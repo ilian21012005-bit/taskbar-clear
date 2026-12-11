@@ -17,6 +17,10 @@ $logPath = Join-Path $stateDir 'inject-at-logon.log'
 
 function Write-Log([string]$Message) {
     Ensure-StateDir
+    if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 65536)) {
+        $tail = Get-Content -LiteralPath $logPath -Tail 100 -ErrorAction SilentlyContinue
+        if ($tail) { Set-Content -LiteralPath $logPath -Value $tail -Encoding UTF8 }
+    }
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
 }

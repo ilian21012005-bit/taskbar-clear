@@ -88,26 +88,24 @@ public:
     void ApplyAppearance(TaskbarAppearance appearance);
 
 private:
-    // Set Fill/Opacity on a Rectangle via GetIInspectableFromHandle + GetPropertyValuesChain
+    // Set Fill/Opacity directly on a Rectangle via cached property indices / GetPropertyValuesChain
     void ApplyToRectangle(InstanceHandle handle, TaskbarAppearance appearance, bool isStroke);
-    void SetRectangleOpacity(IInspectable* pElement, double opacity);
+    void SetRectangleOpacity(InstanceHandle handle, double opacity);
     long m_refCount;
     IXamlDiagnostics* m_pDiag;
     IVisualTreeService3* m_pService;
+    unsigned int m_opacityPropIndex;
+    unsigned int m_fillPropIndex;
 
     // Tracked XAML element handles
     static const int MAX_TASKBARS = 8;
     struct TaskbarInfo {
         InstanceHandle backgroundFill;   // Rectangle#BackgroundFill
         InstanceHandle backgroundStroke; // Rectangle#BackgroundStroke
-        InstanceHandle taskbarFrame;     // Taskbar.TaskbarFrame
         bool active;
     };
     TaskbarInfo m_taskbars[MAX_TASKBARS];
     int m_taskbarCount;
-
-    // Helper: find parent with given type name
-    InstanceHandle FindParentByType(InstanceHandle child, LPCWSTR typeName);
 };
 
 // ── COM class factory ──
