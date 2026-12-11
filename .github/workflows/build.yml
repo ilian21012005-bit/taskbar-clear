@@ -52,9 +52,8 @@ jobs:
             /link /MACHINE:X64 user32.lib psapi.lib shlwapi.lib
           if ($LASTEXITCODE -ne 0) { throw "inject-once compilation failed ($LASTEXITCODE)" }
           cl.exe /nologo /LD /EHsc /O2 /MD /W3 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL `
-            /I"$src" "$src\TaskbarClear.cpp" /Fo:"$obj\TaskbarClear.obj" `
-            /link /DEF:"$src\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib shlwapi.lib shell32.lib WindowsApp.lib `
-            /Fe:"$obj\TaskbarClear.ci.dll"
+            /I"$src" "$src\TaskbarClear.cpp" /Fe:"$obj\TaskbarClear.ci.dll" /Fo:"$obj\TaskbarClear.obj" `
+            /link /DEF:"$src\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib shlwapi.lib shell32.lib WindowsApp.lib
           if ($LASTEXITCODE -ne 0) { throw "TaskbarClear compilation failed ($LASTEXITCODE)" }
 
       - name: Package CI binaries and checksums
