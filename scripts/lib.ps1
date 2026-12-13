@@ -151,8 +151,15 @@ function Rotate-LogFile {
 function Remove-ScheduledTaskSafe {
     param([Parameter(Mandatory)][string]$TaskName)
 
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $existing) {
+        return
+    }
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     cmd /c "schtasks /Delete /TN `"$TaskName`" /F >nul 2>nul" | Out-Null
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        throw "Impossible de supprimer la tache existante '$TaskName' (acces refuse). Relance ce script une fois en Administrateur pour remplacer l'ancienne tache."
+    }
 }
 
 function Restart-ExplorerSafe {

@@ -243,6 +243,10 @@ foreach ($hdrRel in @('native\TaskbarClear\TaskbarClear.h', 'native\TaskbarClear
 }
 $propCppText = Get-Content -LiteralPath (Join-Path $root 'tests\cpp\property_tests.cpp') -Raw
 Assert-True ($propCppText -notmatch '(?m)\bel\.(Name|Type)\s*=\s*L"') 'Raw wide literal assigned to BSTR field in property_tests.cpp'
+$installTaskText = Get-Content -LiteralPath (Join-Path $root 'install-task.ps1') -Raw
+Assert-True (([regex]::Matches($installTaskText, 'Register-ScheduledTask[\s\S]*?-Force')).Count -ge 2) 'install-task.ps1 must pass -Force to Register-ScheduledTask'
+$libText = Get-Content -LiteralPath (Join-Path $root 'scripts\lib.ps1') -Raw
+Assert-True ($libText -match 'Impossible de supprimer la tache existante') 'Remove-ScheduledTaskSafe must report leftover elevated tasks instead of silently failing'
 
 Write-Host '=== Property 10: Native MSVC /W4 build + C++ property tests + dumpbin ==='
 $vcvarsCandidates = @(

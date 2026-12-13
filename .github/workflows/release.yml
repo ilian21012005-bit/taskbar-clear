@@ -27,6 +27,10 @@ jobs:
           .\scripts\update-checksums.ps1
           .\scripts\verify-checksums.ps1
 
+      - name: Run property tests (PowerShell + C++ + dumpbin)
+        shell: pwsh
+        run: powershell -NoProfile -File .\tests\ps\PropertyTests.ps1 -RequireNativeBuild
+
       - name: Pack zip
         shell: pwsh
         run: |

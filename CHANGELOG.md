@@ -4,6 +4,8 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-13
+
 ### Added
 
 - Mode `--logon` natif dans `inject-once.exe` : les taches `TransparentTaskbar-Once` (logon `+5 s`) et `TransparentTaskbar-Unlock` (`+5 s`) executent l'injecteur directement sans lancer PowerShell, avec detection O(1) via event noyau (`Local\TaskbarClear_Loaded_<pid>`) et backoff exponentiel (`50-500 ms`)
@@ -18,7 +20,7 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 - Sync init TAP fiable sans `WH_CALLWNDPROC` (signal sur `SetSite` + `IxdeAttemptCtx` refcounte sans stack-UAF), `SRWLOCK` + `E_POINTER` COM dans `TaskbarClear.dll`
 - `inject-once.exe` : enumeration dynamique des modules (`EnumProcessModules` sans depassement de pile), resolution canonique via `GetFinalPathNameByHandleW`, `VirtualFreeEx` conditionne a `WAIT_OBJECT_0` et verification x64 `HMODULE`
-- Scripts : echappement XML complet de la tache unlock, `Test-SubPath` strict avec `\`, verification `CHECKSUMS.sha256` anti-manifeste vide, correction double installation `install-all.ps1`, sauvegarde/restauration complete des 23 cles `visual-clean` et `SPI_SETANIMATION` valide
+- Scripts : echappement XML complet de la tache unlock, `Test-SubPath` strict avec `\`, verification `CHECKSUMS.sha256` anti-manifeste vide, correction double installation `install-all.ps1`, message explicite si une ancienne tache admin bloque `install-task.ps1` / `uninstall-task.ps1`, sauvegarde/restauration complete des 23 cles `visual-clean` et `SPI_SETANIMATION` valide
 
 ## [1.2.2] - 2026-10-15
 
@@ -81,7 +83,8 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - inject-once.exe (injection one-shot Explorer)
 - Tache planifiee TransparentTaskbar-Once
 
-[Unreleased]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.2...HEAD
+[Unreleased]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.1.0...v1.2.0

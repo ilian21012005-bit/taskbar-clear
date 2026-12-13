@@ -50,6 +50,7 @@ Register-ScheduledTask `
     -Principal $principal `
     -Settings $settings `
     -Description 'Injecte TaskbarClear.dll dans explorer.exe au logon (+5s), puis se termine.' `
+    -Force `
     | Out-Null
 
 $userId = if ($env:USERDOMAIN) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
@@ -62,7 +63,7 @@ $unlockXml = Format-UnlockTaskXml `
     -Delay 'PT5S'
 
 Remove-ScheduledTaskSafe -TaskName $taskUnlock
-Register-ScheduledTask -TaskName $taskUnlock -Xml $unlockXml | Out-Null
+Register-ScheduledTask -TaskName $taskUnlock -Xml $unlockXml -Force | Out-Null
 
 Write-Host ("Taches installees : {0}, {1}" -f $taskLogon, $taskUnlock)
 Write-Host 'Declencheurs    : logon +5s, deverrouillage session +5s (natif sans PowerShell)'
