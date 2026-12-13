@@ -11,16 +11,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $here = $PSScriptRoot
-$setupArgs = @()
+if ($Silent -and $WithVisualClean) {
+    throw 'Combinaison invalide : -Silent implique deja SkipVisualClean. Utilise -WithVisualClean sans -Silent.'
+}
+
+$setupArgs = @('-SkipVisualClean')
 if ($Silent) { $setupArgs += '-Silent' }
-if ($WithVisualClean) {
-    if ($Silent) {
-        throw 'Combinaison invalide : -Silent implique deja SkipVisualClean. Utilise -WithVisualClean sans -Silent.'
-    }
-}
-else {
-    $setupArgs += '-SkipVisualClean'
-}
 if ($SkipDefenderPrompt) { $setupArgs += '-SkipDefenderPrompt' }
 
 & (Join-Path $here 'setup.ps1') @setupArgs

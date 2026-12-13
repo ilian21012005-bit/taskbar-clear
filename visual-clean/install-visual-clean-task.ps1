@@ -7,6 +7,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = Split-Path -Parent $here
+. (Join-Path $root 'scripts\lib.ps1')
+
 $scriptPath = Join-Path $here 'apply-visual-clean.ps1'
 $taskName = 'VisualClean-Once'
 
@@ -14,7 +17,7 @@ if (-not (Test-Path -LiteralPath $scriptPath)) {
     throw "Script introuvable : $scriptPath"
 }
 
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+Remove-ScheduledTaskSafe -TaskName $taskName
 
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 $action = New-ScheduledTaskAction `
@@ -34,14 +37,10 @@ $settings = New-ScheduledTaskSettingsSet `
 Register-ScheduledTask `
     -TaskName $taskName `
     -Action $action `
-    -Trigger $trigger `
+    -Trigger @($trigger) `
     -Principal $principal `
     -Settings $settings `
     -Description 'Desactive animations et effets visuels superflus (registre HKCU, one-shot au logon).' `
     | Out-Null
 
-$info = Get-ScheduledTask -TaskName $taskName
-Write-Host ("Tache installee : {0}" -f $info.TaskName)
-Write-Host 'Declencheur     : ouverture de session +5s'
-Write-Host ("RunLevel        : {0}" -f $info.Principal.RunLevel)
-Write-Host 'Processus       : aucun (script PowerShell puis exit)'
+Write-Host "Tache installee : $taskName (logon +5s, RunLevel Limited)"

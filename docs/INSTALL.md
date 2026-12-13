@@ -61,7 +61,7 @@ Alternative : compilez vous-meme ([README](../README.md#compiler-soi-meme)) — 
 
 | Tache | Declencheur |
 |-------|-------------|
-| `TransparentTaskbar-Once` | Logon **+30 s** |
+| `TransparentTaskbar-Once` | Logon **+5 s** |
 | `TransparentTaskbar-Unlock` | Deverrouillage session **+5 s** |
 
 Aucun exe ne reste en memoire apres l'injection.

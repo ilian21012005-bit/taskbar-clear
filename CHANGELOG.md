@@ -4,6 +4,22 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Mode `--logon` natif dans `inject-once.exe` : les taches `TransparentTaskbar-Once` (logon `+5 s`) et `TransparentTaskbar-Unlock` (`+5 s`) executent l'injecteur directement sans lancer PowerShell, avec detection O(1) via event noyau (`Local\TaskbarClear_Loaded_<pid>`) et backoff exponentiel (`50-500 ms`)
+- Suite de property tests C++ et PowerShell (`tests/cpp/property_tests.cpp`, `tests/ps/PropertyTests.ps1`) executee en CI sous MSVC `/W4 /WX` avec verification `dumpbin /imports` et `/exports`
+
+### Changed
+
+- Suppression des exports IPC inutilises (`SetTaskbar*`, `GetTaskbarTAPVersion`), du suivi `m_taskbars` et de `native/build.cmd` ; DLL Release allegee (`21.5 Ko`, zero I/O disque)
+- Mutualisation des helpers PowerShell dans `scripts/lib.ps1` et `visual-clean/visual-clean-core.ps1`, et synchronisation des binaires `bin\` + `CHECKSUMS.sha256`
+
+### Fixed
+
+- Sync init TAP fiable sans `WH_CALLWNDPROC` (signal sur `SetSite` + `IxdeAttemptCtx` refcounte sans stack-UAF), `SRWLOCK` + `E_POINTER` COM dans `TaskbarClear.dll`
+- `inject-once.exe` : enumeration dynamique des modules (`EnumProcessModules` sans depassement de pile), resolution canonique via `GetFinalPathNameByHandleW`, `VirtualFreeEx` conditionne a `WAIT_OBJECT_0` et verification x64 `HMODULE`
+- Scripts : echappement XML complet de la tache unlock, `Test-SubPath` strict avec `\`, verification `CHECKSUMS.sha256` anti-manifeste vide, correction double installation `install-all.ps1`, sauvegarde/restauration complete des 23 cles `visual-clean` et `SPI_SETANIMATION` valide
+
 ## [1.2.2] - 2026-10-15
 
 ### Added

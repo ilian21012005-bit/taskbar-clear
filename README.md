@@ -40,7 +40,7 @@ Le script :
 
 1. Verifie OS et binaires
 2. Propose l'exclusion Defender (fortement recommande)
-3. Installe les taches logon (+30 s) et deverrouillage (+5 s)
+3. Installe les taches logon (+5 s) et deverrouillage (+5 s)
 4. Applique Clear immediatement
 
 Guide detaille : **[docs/INSTALL.md](docs/INSTALL.md)** · Depannage : **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)**
@@ -87,7 +87,7 @@ Journal logon : `%LOCALAPPDATA%\transparent-taskbar\inject-at-logon.log`
 ## Comment ca marche
 
 ```text
-Logon (+30 s) → apply-at-logon.ps1 → inject-once.exe → LoadLibrary(TaskbarClear.dll) → exit
+Logon (+5 s) → inject-once.exe --logon → LoadLibrary(TaskbarClear.dll) → exit
                                                       ↓
                                             explorer.exe (TAP XAML)
                                                       ↓
@@ -123,7 +123,7 @@ Prerequis : **VS 2022 Build Tools** (C++ + Windows SDK).
 |--------|------|
 | `setup.ps1` | Installation guidee |
 | `bin/` | Binaires precompiles + `CHECKSUMS.sha256` |
-| `install-task.ps1` / `apply-at-logon.ps1` | Demarrage automatique |
+| `install-task.ps1` / `inject-once.exe --logon` | Demarrage automatique (`apply-at-logon.ps1` garde en compatibilite) |
 | `visual-clean/` | Profil performances visuelles |
 | `scripts/` | Verification install / checksums |
 | `native/` | Sources C++ |

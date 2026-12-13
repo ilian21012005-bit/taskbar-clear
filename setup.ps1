@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Installation guidee TaskbarClear (+ option profil visual-clean).
@@ -73,5 +73,5 @@ if (-not $NoApplyNow) {
 }
 
 Write-Host ''
-Write-Host 'Termine. Au prochain login : barre Clear automatique (~30 s apres connexion).'
+Write-Host 'Termine. Au prochain login : barre Clear automatique (~5 s apres connexion).'
 Write-Host 'Log : %LOCALAPPDATA%\transparent-taskbar\inject-at-logon.log'
