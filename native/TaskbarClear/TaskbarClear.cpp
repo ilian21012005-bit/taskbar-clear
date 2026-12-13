@@ -1,27 +1,22 @@
-// TaskbarClear.dll — Clear-only taskbar TAP (based on w11-theming-suite MIT).
-// inject-once LoadLibrary -> InitializeXamlDiagnosticsEx -> BackgroundFill transparent.
-// No IPC poll thread, no SWCA, no WinEvent hooks.
+// TaskbarClear.cpp — Clear-only taskbar TAP for Windows 11.
+// Zero-alloc XAML watcher, zero disk I/O in Release, thread-safe COM lifetime.
 
-#include <initguid.h>   // Must come before guids.h to define (not just declare) GUIDs
+#include <initguid.h>
 #include "TaskbarClear.h"
 #include "guids.h"
-#include <cstring>
+#include "TaskbarClearCore.h"
 #include <cwchar>
-#include <climits>
-#include <oleauto.h>   // SysAllocString, SysFreeString
-#include <shlwapi.h>
+#include <new>
+
+#ifdef NDEBUG
+#define DebugLog(...) ((void)0)
+#else
 #include <shlobj.h>
 #include <cstdio>
 #include <cstdarg>
 #include <share.h>
-
-#pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "shell32.lib")
 
-// ── Debug logging (desactive en Release / NDEBUG — zero I/O disque en prod) ──
-#ifdef NDEBUG
-static void DebugLog(const char*, ...) {}
-#else
 static FILE* g_logFile = nullptr;
 
 static void DebugLog(const char* fmt, ...)
@@ -46,78 +41,45 @@ static void DebugLog(const char* fmt, ...)
 }
 #endif
 
-// ── Globals ──
 HMODULE g_hModule = nullptr;
 std::atomic<long> g_refCount(0);
-IVisualTreeService3* g_pTreeService = nullptr;
-IXamlDiagnostics* g_pDiagnostics = nullptr;
-// Default to TRANSPARENT — the whole point of injecting this DLL
-TaskbarAppearance g_appearance = APPEARANCE_TRANSPARENT;
-VisualTreeWatcher* g_pWatcher = nullptr;
 
-// ── Init sync (TranslucentTB-style, hook retire apres IXDE — idle = 0) ──
+static SRWLOCK g_tapEventLock = SRWLOCK_INIT;
 static HANDLE g_tapReadyEvent = nullptr;
-static HHOOK g_callWndHook = nullptr;
 
 static void SignalTapReady()
 {
+    AcquireSRWLockShared(&g_tapEventLock);
     if (g_tapReadyEvent) {
         SetEvent(g_tapReadyEvent);
     }
+    ReleaseSRWLockShared(&g_tapEventLock);
 }
 
-static void UninstallTapInitHook()
+#ifndef TASKBARCLEAR_UNIT_TEST
+
+static HANDLE g_loadedMarkerEvent = nullptr;
+
+static HANDLE EnsureTapReadyEvent()
 {
-    if (g_callWndHook) {
-        UnhookWindowsHookEx(g_callWndHook);
-        g_callWndHook = nullptr;
-    }
-}
-
-static LRESULT CALLBACK TapInitCallWndProc(int code, WPARAM wParam, LPARAM lParam)
-{
-    if (code >= 0) {
-        SignalTapReady();
-    }
-    return CallNextHookEx(g_callWndHook, code, wParam, lParam);
-}
-
-static bool InstallTapInitHook()
-{
-    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (!tray) {
-        return false;
-    }
-
-    DWORD tid = GetWindowThreadProcessId(tray, nullptr);
-    if (!tid) {
-        return false;
-    }
-
+    AcquireSRWLockExclusive(&g_tapEventLock);
     if (!g_tapReadyEvent) {
         g_tapReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
-    ResetEvent(g_tapReadyEvent);
-
-    UninstallTapInitHook();
-    g_callWndHook = SetWindowsHookExW(WH_CALLWNDPROC, TapInitCallWndProc, g_hModule, tid);
-    return g_callWndHook != nullptr;
+    HANDLE h = g_tapReadyEvent;
+    ReleaseSRWLockExclusive(&g_tapEventLock);
+    return h;
 }
 
-static bool WaitTapReady(DWORD timeoutMs)
+static void ResetTapReady()
 {
-    if (!g_tapReadyEvent) {
-        return false;
+    AcquireSRWLockShared(&g_tapEventLock);
+    if (g_tapReadyEvent) {
+        ResetEvent(g_tapReadyEvent);
     }
-    return WaitForSingleObject(g_tapReadyEvent, timeoutMs) == WAIT_OBJECT_0;
+    ReleaseSRWLockShared(&g_tapEventLock);
 }
 
-// ══════════════════════════════════════════════
-// Stage 2: Self-injection into XAML Diagnostics
-// This runs inside explorer.exe after LoadLibrary injection.
-// Dynamically loads Windows.UI.Xaml.dll, resolves InitializeXamlDiagnosticsEx,
-// and calls it with our own DLL path and CLSID.
-// ══════════════════════════════════════════════
 typedef HRESULT(WINAPI* PFN_InitializeXamlDiagnosticsEx)(
     LPCWSTR endPointName,
     DWORD pid,
@@ -127,110 +89,155 @@ typedef HRESULT(WINAPI* PFN_InitializeXamlDiagnosticsEx)(
     LPCWSTR wszInitializationData
 );
 
+struct IxdeAttemptCtx {
+    std::atomic<long> refs;
+    PFN_InitializeXamlDiagnosticsEx pfn;
+    wchar_t conn[64];
+    DWORD pid;
+    wchar_t dllPath[MAX_PATH];
+    std::atomic<HRESULT> hr;
+
+    IxdeAttemptCtx(
+        PFN_InitializeXamlDiagnosticsEx fn,
+        const wchar_t* endpoint,
+        DWORD processId,
+        const wchar_t* path)
+        : refs(2), pfn(fn), pid(processId), hr(E_FAIL)
+    {
+        wcscpy_s(conn, endpoint);
+        wcscpy_s(dllPath, path);
+    }
+
+    void Release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
+};
+
+static DWORD WINAPI IxdeWorkerProc(LPVOID param)
+{
+    auto* ctx = static_cast<IxdeAttemptCtx*>(param);
+    HRESULT hr = ctx->pfn(ctx->conn, ctx->pid, nullptr, ctx->dllPath, CLSID_TaskbarTAPSite, nullptr);
+    ctx->hr.store(hr, std::memory_order_release);
+    ctx->Release();
+    return 0;
+}
+
 static DWORD WINAPI SelfInjectThread(LPVOID)
 {
+    struct RefGuard {
+        std::atomic<long>& count;
+        explicit RefGuard(std::atomic<long>& c) : count(c) { ++count; }
+        ~RefGuard() { --count; }
+    } guard(g_refCount);
+
     DebugLog("=== SelfInjectThread started ===");
 
-    // Get our own DLL path
-    wchar_t dllPath[MAX_PATH];
-    GetModuleFileNameW(g_hModule, dllPath, MAX_PATH);
-    DebugLog("DLL path: %ls", dllPath);
+    DWORD pid = GetCurrentProcessId();
+    if (!g_loadedMarkerEvent) {
+        wchar_t markerName[64];
+        swprintf_s(markerName, L"Local\\TaskbarClear_Loaded_%lu", static_cast<unsigned long>(pid));
+        g_loadedMarkerEvent = CreateEventW(nullptr, TRUE, TRUE, markerName);
+    }
 
-    // Load Windows.UI.Xaml.dll and resolve InitializeXamlDiagnosticsEx
+    wchar_t dllPath[MAX_PATH];
+    DWORD len = GetModuleFileNameW(g_hModule, dllPath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    }
+
     HMODULE hWux = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hWux) {
-        return HRESULT_FROM_WIN32(GetLastError());
+        return static_cast<DWORD>(HRESULT_FROM_WIN32(GetLastError()));
     }
 
     auto pfnIXDE = reinterpret_cast<PFN_InitializeXamlDiagnosticsEx>(
         GetProcAddress(hWux, "InitializeXamlDiagnosticsEx"));
     if (!pfnIXDE) {
+        DWORD err = GetLastError();
         FreeLibrary(hWux);
-        return HRESULT_FROM_WIN32(GetLastError());
+        return static_cast<DWORD>(HRESULT_FROM_WIN32(err));
     }
 
-    DWORD pid = GetCurrentProcessId();
+    HANDLE readyEvent = EnsureTapReadyEvent();
     HRESULT hr = E_FAIL;
-    UINT8 attempts = 1;
 
-    // Retry loop: each attempt uses a new thread because IXDE is once-per-thread.
-    // Use "VisualDiagConnection{N}" endpoint names (same as TranslucentTB).
-    do {
+    for (unsigned int attempt = 1; attempt <= 60; ++attempt) {
         wchar_t connName[64];
-        wsprintfW(connName, L"VisualDiagConnection%d", (int)attempts);
+        swprintf_s(connName, L"VisualDiagConnection%u", attempt);
 
-        // Must call IXDE on a fresh thread (it's once-per-thread)
-        struct IxdeArgs {
-            PFN_InitializeXamlDiagnosticsEx pfn;
-            LPCWSTR conn;
-            DWORD pid;
-            LPCWSTR dllPath;
-            HRESULT hr;
-        };
+        ResetTapReady();
 
-        IxdeArgs args;
-        args.pfn = pfnIXDE;
-        args.conn = connName;
-        args.pid = pid;
-        args.dllPath = dllPath;
-        args.hr = E_FAIL;
+        auto* ctx = new (std::nothrow) IxdeAttemptCtx(pfnIXDE, connName, pid, dllPath);
+        if (!ctx) {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
 
-        InstallTapInitHook();
+        HANDLE hThread = CreateThread(nullptr, 0, IxdeWorkerProc, ctx, 0, nullptr);
+        if (!hThread) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            ctx->Release();
+            ctx->Release();
+            Sleep(500);
+            continue;
+        }
 
-        bool tapReady = false;
-        HANDLE hThread = CreateThread(nullptr, 0, [](LPVOID param) -> DWORD {
-            auto* a = (IxdeArgs*)param;
-            a->hr = a->pfn(a->conn, a->pid, nullptr, a->dllPath, CLSID_TaskbarTAPSite, nullptr);
-            return 0;
-        }, &args, 0, nullptr);
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (tray) {
+            PostMessageW(tray, WM_NULL, 0, 0);
+        }
 
-        if (hThread) {
-            tapReady = WaitTapReady(35000);
-            WaitForSingleObject(hThread, 5000);
-            CloseHandle(hThread);
-            hr = args.hr;
-            if (tapReady && FAILED(hr)) {
+        bool siteReady = false;
+        if (readyEvent) {
+            HANDLE waits[2] = { readyEvent, hThread };
+            DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, 35000);
+            if (waitRes == WAIT_OBJECT_0) {
+                siteReady = true;
                 hr = S_OK;
+            } else if (waitRes == WAIT_OBJECT_0 + 1) {
+                if (WaitForSingleObject(readyEvent, 500) == WAIT_OBJECT_0) {
+                    siteReady = true;
+                    hr = S_OK;
+                } else {
+                    hr = ctx->hr.load(std::memory_order_acquire);
+                }
+            } else {
+                hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+            }
+        } else {
+            if (WaitForSingleObject(hThread, 35000) == WAIT_OBJECT_0) {
+                hr = ctx->hr.load(std::memory_order_acquire);
+            } else {
+                hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
             }
         }
 
-        UninstallTapInitHook();
+        CloseHandle(hThread);
+        ctx->Release();
 
-        if (SUCCEEDED(hr) || tapReady) {
-            DebugLog("IXDE succeeded on attempt %d (tapReady=%d)", (int)attempts, tapReady ? 1 : 0);
+        if (siteReady || SUCCEEDED(hr)) {
+            DebugLog("IXDE succeeded on attempt %u (siteReady=%d)", attempt, siteReady ? 1 : 0);
             hr = S_OK;
             break;
         }
 
-        DebugLog("IXDE attempt %d failed: 0x%08X", (int)attempts, hr);
-        ++attempts;
+        DebugLog("IXDE attempt %u failed: 0x%08X", attempt, hr);
         Sleep(500);
-    } while (FAILED(hr) && attempts <= 60);
-
-    if (FAILED(hr)) {
-        DebugLog("IXDE FAILED after all attempts. Last HRESULT: 0x%08X", hr);
     }
 
-    if (g_tapReadyEvent) {
-        CloseHandle(g_tapReadyEvent);
-        g_tapReadyEvent = nullptr;
-    }
     FreeLibrary(hWux);
-
-    return hr;
+    return static_cast<DWORD>(hr);
 }
 
-// ══════════════════════════════════════════════
-// DLL Entry Point
-// ══════════════════════════════════════════════
 BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hModule = hInstance;
         DisableThreadLibraryCalls(hInstance);
 
-        // Stage 2: Spawn self-injection thread.
-        // This will call InitializeXamlDiagnosticsEx from WITHIN explorer.exe.
         HANDLE hThread = CreateThread(nullptr, 0, SelfInjectThread, nullptr, 0, nullptr);
         if (hThread) {
             CloseHandle(hThread);
@@ -239,46 +246,19 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID)
     return TRUE;
 }
 
-// ══════════════════════════════════════════════
-// Exported functions (for IPC/version check)
-// ══════════════════════════════════════════════
-extern "C" {
+#endif // TASKBARCLEAR_UNIT_TEST
 
-HRESULT __stdcall SetTaskbarTransparent()
-{
-    g_appearance = APPEARANCE_TRANSPARENT;
-    if (g_pWatcher) g_pWatcher->ApplyAppearance(g_appearance);
-    return S_OK;
-}
-
-HRESULT __stdcall SetTaskbarAcrylic()
-{
-    g_appearance = APPEARANCE_ACRYLIC;
-    if (g_pWatcher) g_pWatcher->ApplyAppearance(g_appearance);
-    return S_OK;
-}
-
-HRESULT __stdcall SetTaskbarDefault()
-{
-    g_appearance = APPEARANCE_DEFAULT;
-    if (g_pWatcher) g_pWatcher->ApplyAppearance(g_appearance);
-    return S_OK;
-}
-
-int __stdcall GetTaskbarTAPVersion()
-{
-    return 1;  // v1.0
-}
-
-} // extern "C"
-
-// ══════════════════════════════════════════════
-// COM: DllGetClassObject + DllCanUnloadNow
-// ══════════════════════════════════════════════
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
+    if (!ppv) {
+        return E_POINTER;
+    }
+    *ppv = nullptr;
     if (rclsid == CLSID_TaskbarTAPSite) {
-        auto* factory = new TaskbarTAPFactory();
+        auto* factory = new (std::nothrow) TaskbarTAPFactory();
+        if (!factory) {
+            return E_OUTOFMEMORY;
+        }
         HRESULT hr = factory->QueryInterface(riid, ppv);
         factory->Release();
         return hr;
@@ -288,16 +268,19 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 
 STDAPI DllCanUnloadNow()
 {
-    return (g_refCount == 0) ? S_OK : S_FALSE;
+    return (g_refCount.load(std::memory_order_acquire) == 0) ? S_OK : S_FALSE;
 }
 
-// ══════════════════════════════════════════════
-// TaskbarTAPFactory (IClassFactory)
-// ══════════════════════════════════════════════
-TaskbarTAPFactory::TaskbarTAPFactory() : m_refCount(1) { g_refCount++; }
+TaskbarTAPFactory::TaskbarTAPFactory() : m_refCount(1)
+{
+    ++g_refCount;
+}
 
 HRESULT TaskbarTAPFactory::QueryInterface(REFIID riid, void** ppv)
 {
+    if (!ppv) {
+        return E_POINTER;
+    }
     if (riid == IID_IUnknown || riid == IID_IClassFactory) {
         *ppv = static_cast<IClassFactory*>(this);
         AddRef();
@@ -307,18 +290,34 @@ HRESULT TaskbarTAPFactory::QueryInterface(REFIID riid, void** ppv)
     return E_NOINTERFACE;
 }
 
-ULONG TaskbarTAPFactory::AddRef() { return InterlockedIncrement(&m_refCount); }
+ULONG TaskbarTAPFactory::AddRef()
+{
+    return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
 ULONG TaskbarTAPFactory::Release()
 {
-    long ref = InterlockedDecrement(&m_refCount);
-    if (ref == 0) { g_refCount--; delete this; }
-    return ref;
+    long ref = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (ref == 0) {
+        --g_refCount;
+        delete this;
+    }
+    return static_cast<ULONG>(ref);
 }
 
 HRESULT TaskbarTAPFactory::CreateInstance(IUnknown* pOuter, REFIID riid, void** ppv)
 {
-    if (pOuter) return CLASS_E_NOAGGREGATION;
-    auto* site = new TaskbarTAPSite();
+    if (!ppv) {
+        return E_POINTER;
+    }
+    *ppv = nullptr;
+    if (pOuter) {
+        return CLASS_E_NOAGGREGATION;
+    }
+    auto* site = new (std::nothrow) TaskbarTAPSite();
+    if (!site) {
+        return E_OUTOFMEMORY;
+    }
     HRESULT hr = site->QueryInterface(riid, ppv);
     site->Release();
     return hr;
@@ -326,30 +325,37 @@ HRESULT TaskbarTAPFactory::CreateInstance(IUnknown* pOuter, REFIID riid, void** 
 
 HRESULT TaskbarTAPFactory::LockServer(BOOL fLock)
 {
-    if (fLock) g_refCount++;
-    else g_refCount--;
+    if (fLock) {
+        ++g_refCount;
+    } else {
+        --g_refCount;
+    }
     return S_OK;
 }
 
-// ══════════════════════════════════════════════
-// TaskbarTAPSite (IObjectWithSite)
-// XAML Diagnostics calls SetSite() with the diagnostics provider.
-// We QI for IVisualTreeService3 and IXamlDiagnostics, then start
-// watching the visual tree.
-// ══════════════════════════════════════════════
-TaskbarTAPSite::TaskbarTAPSite() : m_refCount(1), m_pSite(nullptr)
+TaskbarTAPSite::TaskbarTAPSite()
+    : m_refCount(1),
+      m_lock(SRWLOCK_INIT),
+      m_pSite(nullptr),
+      m_pTreeService(nullptr),
+      m_pWatcher(nullptr)
 {
-    g_refCount++;
+    ++g_refCount;
 }
 
 TaskbarTAPSite::~TaskbarTAPSite()
 {
+    if (m_pWatcher) m_pWatcher->Release();
+    if (m_pTreeService) m_pTreeService->Release();
     if (m_pSite) m_pSite->Release();
-    g_refCount--;
+    --g_refCount;
 }
 
 HRESULT TaskbarTAPSite::QueryInterface(REFIID riid, void** ppv)
 {
+    if (!ppv) {
+        return E_POINTER;
+    }
     if (riid == IID_IUnknown || riid == IID_IObjectWithSite) {
         *ppv = static_cast<IObjectWithSite*>(this);
         AddRef();
@@ -359,52 +365,104 @@ HRESULT TaskbarTAPSite::QueryInterface(REFIID riid, void** ppv)
     return E_NOINTERFACE;
 }
 
-ULONG TaskbarTAPSite::AddRef() { return InterlockedIncrement(&m_refCount); }
+ULONG TaskbarTAPSite::AddRef()
+{
+    return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
 ULONG TaskbarTAPSite::Release()
 {
-    long ref = InterlockedDecrement(&m_refCount);
-    if (ref == 0) delete this;
-    return ref;
+    long ref = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (ref == 0) {
+        delete this;
+    }
+    return static_cast<ULONG>(ref);
+}
+
+struct AdviseArgs {
+    IVisualTreeService3* service;
+    VisualTreeWatcher* watcher;
+};
+
+static DWORD WINAPI AdviseVisualTreeThreadProc(LPVOID param)
+{
+    auto* args = static_cast<AdviseArgs*>(param);
+    args->service->AdviseVisualTreeChange(args->watcher);
+    args->watcher->Release();
+    args->service->Release();
+    delete args;
+    --g_refCount;
+    return 0;
 }
 
 HRESULT TaskbarTAPSite::SetSite(IUnknown* pUnkSite)
 {
     DebugLog("=== SetSite called (pUnkSite=%p) ===", pUnkSite);
 
-    // Release previous site
-    if (m_pSite) { m_pSite->Release(); m_pSite = nullptr; }
-    if (g_pTreeService) { g_pTreeService->Release(); g_pTreeService = nullptr; }
-    if (g_pDiagnostics) { g_pDiagnostics->Release(); g_pDiagnostics = nullptr; }
-    if (g_pWatcher) { g_pWatcher->Release(); g_pWatcher = nullptr; }
+    IUnknown* oldSite = nullptr;
+    IVisualTreeService3* oldService = nullptr;
+    VisualTreeWatcher* oldWatcher = nullptr;
 
-    if (!pUnkSite) return S_OK;  // Disconnecting
+    AcquireSRWLockExclusive(&m_lock);
+    oldSite = m_pSite;
+    oldService = m_pTreeService;
+    oldWatcher = m_pWatcher;
+    m_pSite = nullptr;
+    m_pTreeService = nullptr;
+    m_pWatcher = nullptr;
+    ReleaseSRWLockExclusive(&m_lock);
 
+    if (oldWatcher) oldWatcher->Release();
+    if (oldService) oldService->Release();
+    if (oldSite) oldSite->Release();
+
+    if (!pUnkSite) {
+        return S_OK;
+    }
+
+    IVisualTreeService3* pService = nullptr;
+    HRESULT hr = pUnkSite->QueryInterface(
+        __uuidof(IVisualTreeService3),
+        reinterpret_cast<void**>(&pService));
+    DebugLog("QI IVisualTreeService3: 0x%08X (ptr=%p)", hr, pService);
+    if (FAILED(hr) || !pService) {
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+
+    auto* pWatcher = new (std::nothrow) VisualTreeWatcher(pService);
+    if (!pWatcher) {
+        pService->Release();
+        return E_OUTOFMEMORY;
+    }
+
+    AcquireSRWLockExclusive(&m_lock);
+    oldSite = m_pSite;
+    oldService = m_pTreeService;
+    oldWatcher = m_pWatcher;
     m_pSite = pUnkSite;
     m_pSite->AddRef();
+    m_pTreeService = pService;
+    m_pWatcher = pWatcher;
+    ReleaseSRWLockExclusive(&m_lock);
 
-    // QI for the XAML diagnostics interfaces
-    HRESULT hr = pUnkSite->QueryInterface(__uuidof(IXamlDiagnostics),
-                                           reinterpret_cast<void**>(&g_pDiagnostics));
-    DebugLog("QI IXamlDiagnostics: 0x%08X (ptr=%p)", hr, g_pDiagnostics);
-    if (FAILED(hr)) return hr;
+    if (oldWatcher) oldWatcher->Release();
+    if (oldService) oldService->Release();
+    if (oldSite) oldSite->Release();
 
-    hr = pUnkSite->QueryInterface(__uuidof(IVisualTreeService3),
-                                   reinterpret_cast<void**>(&g_pTreeService));
-    DebugLog("QI IVisualTreeService3: 0x%08X (ptr=%p)", hr, g_pTreeService);
-    if (FAILED(hr)) return hr;
-
-    // Create watcher and subscribe to visual tree changes
-    // Run AdviseVisualTreeChange on a new thread to avoid blocking
-    g_pWatcher = new VisualTreeWatcher(g_pDiagnostics, g_pTreeService);
-
-    HANDLE hThread = CreateThread(nullptr, 0, [](LPVOID param) -> DWORD {
-        auto* watcher = (VisualTreeWatcher*)param;
-        HRESULT hr = g_pTreeService->AdviseVisualTreeChange(watcher);
-        return hr;
-    }, g_pWatcher, 0, nullptr);
-
-    if (hThread) {
-        CloseHandle(hThread);
+    auto* advise = new (std::nothrow) AdviseArgs{ pService, pWatcher };
+    if (advise) {
+        pService->AddRef();
+        pWatcher->AddRef();
+        ++g_refCount;
+        HANDLE hThread = CreateThread(nullptr, 0, AdviseVisualTreeThreadProc, advise, 0, nullptr);
+        if (hThread) {
+            CloseHandle(hThread);
+        } else {
+            --g_refCount;
+            pWatcher->Release();
+            pService->Release();
+            delete advise;
+        }
     }
 
     SignalTapReady();
@@ -413,37 +471,51 @@ HRESULT TaskbarTAPSite::SetSite(IUnknown* pUnkSite)
 
 HRESULT TaskbarTAPSite::GetSite(REFIID riid, void** ppvSite)
 {
-    if (!m_pSite) {
-        *ppvSite = nullptr;
+    if (!ppvSite) {
+        return E_POINTER;
+    }
+    *ppvSite = nullptr;
+
+    AcquireSRWLockShared(&m_lock);
+    IUnknown* site = m_pSite;
+    if (site) {
+        site->AddRef();
+    }
+    ReleaseSRWLockShared(&m_lock);
+
+    if (!site) {
         return E_FAIL;
     }
-    return m_pSite->QueryInterface(riid, ppvSite);
+    HRESULT hr = site->QueryInterface(riid, ppvSite);
+    site->Release();
+    return hr;
 }
 
-// ══════════════════════════════════════════════
-// VisualTreeWatcher (IVisualTreeServiceCallback2)
-// Watches XAML element creation/mutation to find and modify
-// the taskbar background elements.
-// ══════════════════════════════════════════════
-VisualTreeWatcher::VisualTreeWatcher(IXamlDiagnostics* pDiag, IVisualTreeService3* pService)
-    : m_refCount(1), m_pDiag(pDiag), m_pService(pService),
-      m_opacityPropIndex(UINT_MAX), m_fillPropIndex(UINT_MAX), m_taskbarCount(0)
+VisualTreeWatcher::VisualTreeWatcher(IVisualTreeService3* pService)
+    : m_refCount(1),
+      m_pService(pService),
+      m_opacityPropIndex(UINT_MAX),
+      m_fillPropIndex(UINT_MAX)
 {
-    g_refCount++;
-    if (m_pDiag) m_pDiag->AddRef();
-    if (m_pService) m_pService->AddRef();
-    memset(m_taskbars, 0, sizeof(m_taskbars));
+    ++g_refCount;
+    if (m_pService) {
+        m_pService->AddRef();
+    }
 }
 
 VisualTreeWatcher::~VisualTreeWatcher()
 {
-    if (m_pDiag) m_pDiag->Release();
-    if (m_pService) m_pService->Release();
-    g_refCount--;
+    if (m_pService) {
+        m_pService->Release();
+    }
+    --g_refCount;
 }
 
 HRESULT VisualTreeWatcher::QueryInterface(REFIID riid, void** ppv)
 {
+    if (!ppv) {
+        return E_POINTER;
+    }
     if (riid == IID_IUnknown ||
         riid == __uuidof(IVisualTreeServiceCallback) ||
         riid == __uuidof(IVisualTreeServiceCallback2)) {
@@ -455,235 +527,37 @@ HRESULT VisualTreeWatcher::QueryInterface(REFIID riid, void** ppv)
     return E_NOINTERFACE;
 }
 
-ULONG VisualTreeWatcher::AddRef() { return InterlockedIncrement(&m_refCount); }
-ULONG VisualTreeWatcher::Release()
+ULONG VisualTreeWatcher::AddRef()
 {
-    long ref = InterlockedDecrement(&m_refCount);
-    if (ref == 0) delete this;
-    return ref;
+    return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
-// ── OnVisualTreeChange ──
-// Called by XAML Diagnostics whenever an element is added/removed/changed.
-// We look for Rectangle#BackgroundFill and Rectangle#BackgroundStroke.
+ULONG VisualTreeWatcher::Release()
+{
+    long ref = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (ref == 0) {
+        delete this;
+    }
+    return static_cast<ULONG>(ref);
+}
+
 HRESULT VisualTreeWatcher::OnVisualTreeChange(
-    ParentChildRelation /*relation*/,
+    ParentChildRelation,
     VisualElement element,
     VisualMutationType mutationType)
 {
-    if (mutationType == Add) {
-        if (!element.Name || !element.Type) {
-            return S_OK;
-        }
-
-        // Zero-allocation fast path: 99.9% of XAML nodes exit on first char compare
-        bool isBackgroundFill = (wcscmp(element.Name, L"BackgroundFill") == 0 &&
-                                 wcsstr(element.Type, L"Rectangle") != nullptr);
-        bool isBackgroundStroke = (!isBackgroundFill &&
-                                   wcscmp(element.Name, L"BackgroundStroke") == 0 &&
-                                   wcsstr(element.Type, L"Rectangle") != nullptr);
-
-        if (isBackgroundFill || isBackgroundStroke) {
-            DebugLog("Found element: name='%ls' type='%ls' handle=%llu",
-                element.Name, element.Type, (unsigned long long)element.Handle);
-
-            int slot = -1;
-            int freeSlot = -1;
-            for (int i = 0; i < m_taskbarCount; i++) {
-                if (!m_taskbars[i].active) {
-                    if (freeSlot < 0) freeSlot = i;
-                    continue;
-                }
-                if (isBackgroundFill && m_taskbars[i].backgroundFill == 0) {
-                    slot = i; break;
-                }
-                if (isBackgroundStroke && m_taskbars[i].backgroundStroke == 0) {
-                    slot = i; break;
-                }
-            }
-
-            if (slot < 0 && freeSlot >= 0) {
-                slot = freeSlot;
-                m_taskbars[slot].active = true;
-                m_taskbars[slot].backgroundFill = 0;
-                m_taskbars[slot].backgroundStroke = 0;
-            } else if (slot < 0 && m_taskbarCount < MAX_TASKBARS) {
-                slot = m_taskbarCount++;
-                m_taskbars[slot].active = true;
-                m_taskbars[slot].backgroundFill = 0;
-                m_taskbars[slot].backgroundStroke = 0;
-            }
-
-            if (slot >= 0) {
-                if (isBackgroundFill) {
-                    m_taskbars[slot].backgroundFill = element.Handle;
-                } else {
-                    m_taskbars[slot].backgroundStroke = element.Handle;
-                }
-
-                // Apply only to the newly discovered rectangle (avoid re-applying existing slots)
-                if (g_appearance != APPEARANCE_DEFAULT) {
-                    ApplyToRectangle(element.Handle, g_appearance, isBackgroundStroke);
-                }
-            }
-        }
+    if (mutationType == Add && IsTargetTaskbarRect(element.Name, element.Type)) {
+        DebugLog("Found element: name='%ls' type='%ls' handle=%llu",
+            element.Name, element.Type, static_cast<unsigned long long>(element.Handle));
+        ApplyClearToRectangle(m_pService, element.Handle, m_opacityPropIndex, m_fillPropIndex);
     }
-    else if (mutationType == Remove) {
-        for (int i = 0; i < m_taskbarCount; i++) {
-            if (!m_taskbars[i].active) continue;
-            if (m_taskbars[i].backgroundFill == element.Handle)
-                m_taskbars[i].backgroundFill = 0;
-            if (m_taskbars[i].backgroundStroke == element.Handle)
-                m_taskbars[i].backgroundStroke = 0;
-
-            if (m_taskbars[i].backgroundFill == 0 &&
-                m_taskbars[i].backgroundStroke == 0) {
-                m_taskbars[i].active = false;
-            }
-        }
-    }
-
     return S_OK;
 }
 
 HRESULT VisualTreeWatcher::OnElementStateChanged(
-    InstanceHandle /*element*/,
-    VisualElementState /*elementState*/,
-    LPCWSTR /*context*/)
+    InstanceHandle,
+    VisualElementState,
+    LPCWSTR)
 {
     return S_OK;
-}
-
-// ── ApplyAppearance: direct handle property updates with cached property indices ──
-
-void VisualTreeWatcher::ApplyAppearance(TaskbarAppearance appearance)
-{
-    DebugLog("ApplyAppearance called: mode=%d taskbarCount=%d", (int)appearance, m_taskbarCount);
-    if (!m_pService) { DebugLog("  ERROR: m_pService is null!"); return; }
-
-    for (int i = 0; i < m_taskbarCount; i++) {
-        if (!m_taskbars[i].active) continue;
-
-        InstanceHandle bgFill = m_taskbars[i].backgroundFill;
-        InstanceHandle bgStroke = m_taskbars[i].backgroundStroke;
-
-        if (bgFill != 0) {
-            ApplyToRectangle(bgFill, appearance, false);
-        }
-        if (bgStroke != 0) {
-            ApplyToRectangle(bgStroke, appearance, true);
-        }
-    }
-}
-
-void VisualTreeWatcher::ApplyToRectangle(InstanceHandle handle,
-                                          TaskbarAppearance appearance,
-                                          bool isStroke)
-{
-    if (appearance == APPEARANCE_TRANSPARENT ||
-        (appearance == APPEARANCE_ACRYLIC && isStroke)) {
-        SetRectangleOpacity(handle, 0.0);
-    }
-    else if (appearance == APPEARANCE_ACRYLIC && !isStroke) {
-        SetRectangleOpacity(handle, 0.3);
-    }
-    else if (appearance == APPEARANCE_DEFAULT) {
-        SetRectangleOpacity(handle, 1.0);
-    }
-}
-
-void VisualTreeWatcher::SetRectangleOpacity(InstanceHandle handle, double opacity)
-{
-    if (!m_pService || handle == 0) return;
-
-    auto resolveIndices = [&]() {
-        unsigned int propCount = 0;
-        PropertyChainSource* pSources = nullptr;
-        unsigned int srcCount = 0;
-        PropertyChainValue* pValues = nullptr;
-
-        HRESULT hr = m_pService->GetPropertyValuesChain(handle, &srcCount, &pSources, &propCount, &pValues);
-        DebugLog("  GetPropertyValuesChain: 0x%08X (props=%u, sources=%u)", hr, propCount, srcCount);
-        if (FAILED(hr)) return;
-
-        unsigned int fillIdx = UINT_MAX;
-        unsigned int opacityIdx = UINT_MAX;
-
-        for (unsigned int p = 0; p < propCount; p++) {
-            if (pValues[p].PropertyName) {
-                if (fillIdx == UINT_MAX && wcscmp(pValues[p].PropertyName, L"Fill") == 0) {
-                    fillIdx = pValues[p].Index;
-                } else if (opacityIdx == UINT_MAX && wcscmp(pValues[p].PropertyName, L"Opacity") == 0) {
-                    opacityIdx = pValues[p].Index;
-                }
-                if (fillIdx != UINT_MAX && opacityIdx != UINT_MAX) break;
-            }
-        }
-
-        if (opacityIdx != UINT_MAX) m_opacityPropIndex = opacityIdx;
-        if (fillIdx != UINT_MAX) m_fillPropIndex = fillIdx;
-
-        for (unsigned int p = 0; p < propCount; p++) {
-            if (pValues[p].PropertyName) SysFreeString(pValues[p].PropertyName);
-            if (pValues[p].Value) SysFreeString(pValues[p].Value);
-            if (pValues[p].Type) SysFreeString(pValues[p].Type);
-            if (pValues[p].DeclaringType) SysFreeString(pValues[p].DeclaringType);
-            if (pValues[p].ValueType) SysFreeString(pValues[p].ValueType);
-            if (pValues[p].ItemType) SysFreeString(pValues[p].ItemType);
-        }
-        CoTaskMemFree(pValues);
-        for (unsigned int s = 0; s < srcCount; s++) {
-            if (pSources[s].Name) SysFreeString(pSources[s].Name);
-            if (pSources[s].TargetType) SysFreeString(pSources[s].TargetType);
-        }
-        CoTaskMemFree(pSources);
-    };
-
-    if (m_opacityPropIndex == UINT_MAX || m_fillPropIndex == UINT_MAX) {
-        resolveIndices();
-    }
-
-    auto applyWithCurrentIndices = [&]() -> bool {
-        bool ok = true;
-        if (m_opacityPropIndex != UINT_MAX) {
-            const wchar_t* opValStr = (opacity <= 0.0) ? L"0" : ((opacity >= 1.0) ? L"1" : L"0.3");
-            InstanceHandle hValue = 0;
-            BSTR bstrType = SysAllocString(L"Double");
-            BSTR bstrVal = SysAllocString(opValStr);
-            HRESULT hr = m_pService->CreateInstance(bstrType, bstrVal, &hValue);
-            SysFreeString(bstrType);
-            SysFreeString(bstrVal);
-            if (SUCCEEDED(hr)) {
-                hr = m_pService->SetProperty(handle, hValue, m_opacityPropIndex);
-                DebugLog("  SetProperty(opacity, idx=%u) = 0x%08X", m_opacityPropIndex, hr);
-                if (FAILED(hr)) ok = false;
-            } else {
-                ok = false;
-            }
-        }
-        if (m_fillPropIndex != UINT_MAX && opacity < 1.0) {
-            InstanceHandle hBrush = 0;
-            BSTR bstrType = SysAllocString(L"Windows.UI.Xaml.Media.SolidColorBrush");
-            BSTR bstrVal = SysAllocString(L"Transparent");
-            HRESULT hr = m_pService->CreateInstance(bstrType, bstrVal, &hBrush);
-            SysFreeString(bstrType);
-            SysFreeString(bstrVal);
-            if (SUCCEEDED(hr)) {
-                hr = m_pService->SetProperty(handle, hBrush, m_fillPropIndex);
-                DebugLog("  SetProperty(fill, idx=%u) = 0x%08X", m_fillPropIndex, hr);
-                if (FAILED(hr)) ok = false;
-            } else {
-                ok = false;
-            }
-        }
-        return ok;
-    };
-
-    if (!applyWithCurrentIndices()) {
-        // Fallback: refresh cached indices once in case XAML metadata changed
-        m_opacityPropIndex = UINT_MAX;
-        m_fillPropIndex = UINT_MAX;
-        resolveIndices();
-        applyWithCurrentIndices();
-    }
 }

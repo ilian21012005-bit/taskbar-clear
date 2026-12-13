@@ -17,13 +17,11 @@ if (-not $isAdmin) {
 }
 
 $here = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
-$binPath = (Resolve-Path -LiteralPath (Join-Path $here 'bin')).Path
-if (-not $binPath.StartsWith($here, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Chemin bin invalide : $binPath"
-}
+. (Join-Path $here 'scripts\lib.ps1')
 
-if (-not (Test-Path -LiteralPath $binPath)) {
-    throw "Dossier introuvable : $binPath"
+$binPath = (Resolve-Path -LiteralPath (Join-Path $here 'bin')).Path
+if (-not (Test-SubPath -ChildPath $binPath -ParentDir $here)) {
+    throw "Chemin bin invalide : $binPath"
 }
 
 $pref = Get-MpPreference

@@ -7,15 +7,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
 $here = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
-$issues = @()
+. (Join-Path $PSScriptRoot 'lib.ps1')
 
+$issues = @()
 function Add-Issue([string]$Text) { $script:issues += $Text }
 
 Write-Host '=== TaskbarClear - verification ===' -ForegroundColor Cyan
 Write-Host "Repo: $here"
 Write-Host "Build OS: $([Environment]::OSVersion.VersionString)"
 
-foreach ($rel in @('bin\inject-once.exe', 'bin\TaskbarClear.dll', 'apply-at-logon.ps1')) {
+foreach ($rel in @('bin\inject-once.exe', 'bin\TaskbarClear.dll')) {
     $p = Join-Path $here $rel
     if (Test-Path -LiteralPath $p) {
         Write-Host "OK  $rel"
@@ -35,10 +36,7 @@ foreach ($taskName in @('TransparentTaskbar-Once', 'TransparentTaskbar-Unlock', 
     $info = Get-ScheduledTaskInfo -TaskName $taskName
     Write-Host ("OK  {0} LastRun={1} Result={2}" -f $taskName, $info.LastRunTime, $info.LastTaskResult)
 
-    # 267011 (0x41303) = tache jamais executée — normal avant premier logon/unlock
-    $neverRun = 267011
-    $isTaskbar = $taskName -like 'TransparentTaskbar-*'
-    if ($isTaskbar -and $info.LastTaskResult -ne 0 -and $info.LastTaskResult -ne $neverRun) {
+    if (($taskName -like 'TransparentTaskbar-*') -and -not (Test-ScheduledTaskResultOk -LastTaskResult $info.LastTaskResult)) {
         Add-Issue "Derniere execution $taskName en echec: $($info.LastTaskResult)"
     }
 }

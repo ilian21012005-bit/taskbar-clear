@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Wrapper logon : attend Explorer, lance inject-once, journalise le resultat.
+# Wrapper logon compatible : delegue retry et rotation de log a inject-once / scripts/lib.ps1.
 [CmdletBinding()]
 param(
     [int]$MaxAttempts = 3,
@@ -10,25 +10,19 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $here = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
+. (Join-Path $here 'scripts\lib.ps1')
+
 $exe = Join-Path $here 'bin\inject-once.exe'
 $expectedBin = Join-Path $here 'bin'
 $stateDir = Join-Path $env:LOCALAPPDATA 'transparent-taskbar'
 $logPath = Join-Path $stateDir 'inject-at-logon.log'
 
 function Write-Log([string]$Message) {
-    Ensure-StateDir
-    if ((Test-Path -LiteralPath $logPath) -and ((Get-Item -LiteralPath $logPath).Length -gt 65536)) {
-        $tail = Get-Content -LiteralPath $logPath -Tail 100 -ErrorAction SilentlyContinue
-        if ($tail) { Set-Content -LiteralPath $logPath -Value $tail -Encoding UTF8 }
-    }
-    $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8
-}
-
-function Ensure-StateDir {
     if (-not (Test-Path -LiteralPath $stateDir)) {
         New-Item -ItemType Directory -Path $stateDir -Force | Out-Null
     }
+    Rotate-LogFile -Path $logPath -MaxBytes 65536 -KeepLines 100
+    Add-Content -LiteralPath $logPath -Value ('{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding UTF8
 }
 
 try {
@@ -37,28 +31,18 @@ try {
     }
 
     $resolvedExe = (Resolve-Path -LiteralPath $exe).Path
-    if (-not $resolvedExe.StartsWith($expectedBin, [StringComparison]::OrdinalIgnoreCase)) {
+    if (-not (Test-SubPath -ChildPath $resolvedExe -ParentDir $expectedBin)) {
         throw "Chemin inject-once.exe inattendu : $resolvedExe"
     }
 
-    $lastCode = 1
-    $lastOutput = ''
-
-    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        $lastOutput = (& $resolvedExe 2>&1 | Out-String).Trim()
-        $lastCode = $LASTEXITCODE
-        Write-Log ("attempt={0}/{1} exit={2} {3}" -f $attempt, $MaxAttempts, $lastCode, ($lastOutput -replace '\s+', ' '))
-
-        if ($lastCode -eq 0) {
-            exit 0
-        }
-
-        if ($attempt -lt $MaxAttempts) {
-            Start-Sleep -Seconds $RetryDelaySeconds
-        }
+    $code = Invoke-WithRetry -MaxAttempts $MaxAttempts -RetryDelaySeconds $RetryDelaySeconds -Action {
+        param([int]$attempt)
+        $output = (& $resolvedExe 2>&1 | Out-String).Trim()
+        $rc = [int]$LASTEXITCODE
+        Write-Log ("attempt={0}/{1} exit={2} {3}" -f $attempt, $MaxAttempts, $rc, ($output -replace '\s+', ' '))
+        return $rc
     }
-
-    exit $lastCode
+    exit $code
 }
 catch {
     Write-Log ("ERREUR: {0}" -f $_.Exception.Message)

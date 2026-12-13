@@ -1,114 +1,67 @@
-// TaskbarTAP.h — Minimal Taskbar Appearance Plugin for w11-theming-suite
-// Implements IObjectWithSite + IVisualTreeServiceCallback2 to modify the
-// XAML visual tree of the Windows 11 taskbar (Rectangle#BackgroundFill).
-//
-// Based on techniques from RainbowTaskbar (MIT) and TranslucentTB (GPL).
-// This implementation is original code for w11-theming-suite.
+// TaskbarClear.h — Minimal Clear-only Taskbar Appearance Plugin (TAP)
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
-#include <ocidl.h>     // IObjectWithSite
-#include <unknwn.h>     // IClassFactory
-#include <xamlOM.h>     // IVisualTreeService3, IXamlDiagnostics, IVisualTreeServiceCallback2
-#include <oleauto.h>    // SysAllocString, SysFreeString
+#include <ocidl.h>
+#include <unknwn.h>
+#include <xamlOM.h>
 #include <atomic>
 
-// Forward declarations
 class TaskbarTAPSite;
 class VisualTreeWatcher;
 
-// ── Global state ──
 extern HMODULE g_hModule;
 extern std::atomic<long> g_refCount;
-extern IVisualTreeService3* g_pTreeService;
-extern IXamlDiagnostics* g_pDiagnostics;
 
-// Appearance modes
-enum TaskbarAppearance {
-    APPEARANCE_DEFAULT = 0,
-    APPEARANCE_TRANSPARENT = 1,
-    APPEARANCE_ACRYLIC = 2
-};
-
-extern TaskbarAppearance g_appearance;
-
-// ── Exported C functions (called from PowerShell via P/Invoke) ──
-extern "C" {
-    __declspec(dllexport) HRESULT __stdcall SetTaskbarTransparent();
-    __declspec(dllexport) HRESULT __stdcall SetTaskbarAcrylic();
-    __declspec(dllexport) HRESULT __stdcall SetTaskbarDefault();
-    __declspec(dllexport) int __stdcall GetTaskbarTAPVersion();
-}
-
-// ── COM class: TAPSite — receives XAML diagnostics site ──
-class TaskbarTAPSite : public IObjectWithSite {
-public:
-    TaskbarTAPSite();
-    virtual ~TaskbarTAPSite();
-
-    // IUnknown
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
-    ULONG STDMETHODCALLTYPE AddRef() override;
-    ULONG STDMETHODCALLTYPE Release() override;
-
-    // IObjectWithSite
-    HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override;
-    HRESULT STDMETHODCALLTYPE GetSite(REFIID riid, void** ppvSite) override;
-
-private:
-    long m_refCount;
-    IUnknown* m_pSite;
-};
-
-// ── COM class: VisualTreeWatcher — watches XAML tree changes ──
 class VisualTreeWatcher : public IVisualTreeServiceCallback2 {
 public:
-    VisualTreeWatcher(IXamlDiagnostics* pDiag, IVisualTreeService3* pService);
+    explicit VisualTreeWatcher(IVisualTreeService3* pService);
     virtual ~VisualTreeWatcher();
 
-    // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
     ULONG STDMETHODCALLTYPE AddRef() override;
     ULONG STDMETHODCALLTYPE Release() override;
 
-    // IVisualTreeServiceCallback
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(
         ParentChildRelation relation,
         VisualElement element,
         VisualMutationType mutationType) override;
 
-    // IVisualTreeServiceCallback2
     HRESULT STDMETHODCALLTYPE OnElementStateChanged(
         InstanceHandle element,
         VisualElementState elementState,
         LPCWSTR context) override;
 
-    // Apply current appearance to tracked taskbar elements
-    void ApplyAppearance(TaskbarAppearance appearance);
-
 private:
-    // Set Fill/Opacity directly on a Rectangle via cached property indices / GetPropertyValuesChain
-    void ApplyToRectangle(InstanceHandle handle, TaskbarAppearance appearance, bool isStroke);
-    void SetRectangleOpacity(InstanceHandle handle, double opacity);
-    long m_refCount;
-    IXamlDiagnostics* m_pDiag;
+    std::atomic<long> m_refCount;
     IVisualTreeService3* m_pService;
-    unsigned int m_opacityPropIndex;
-    unsigned int m_fillPropIndex;
-
-    // Tracked XAML element handles
-    static const int MAX_TASKBARS = 8;
-    struct TaskbarInfo {
-        InstanceHandle backgroundFill;   // Rectangle#BackgroundFill
-        InstanceHandle backgroundStroke; // Rectangle#BackgroundStroke
-        bool active;
-    };
-    TaskbarInfo m_taskbars[MAX_TASKBARS];
-    int m_taskbarCount;
+    std::atomic<unsigned int> m_opacityPropIndex;
+    std::atomic<unsigned int> m_fillPropIndex;
 };
 
-// ── COM class factory ──
+class TaskbarTAPSite : public IObjectWithSite {
+public:
+    TaskbarTAPSite();
+    virtual ~TaskbarTAPSite();
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override;
+    HRESULT STDMETHODCALLTYPE GetSite(REFIID riid, void** ppvSite) override;
+
+private:
+    std::atomic<long> m_refCount;
+    SRWLOCK m_lock;
+    IUnknown* m_pSite;
+    IVisualTreeService3* m_pTreeService;
+    VisualTreeWatcher* m_pWatcher;
+};
+
 class TaskbarTAPFactory : public IClassFactory {
 public:
     TaskbarTAPFactory();
@@ -121,5 +74,5 @@ public:
     HRESULT STDMETHODCALLTYPE LockServer(BOOL fLock) override;
 
 private:
-    long m_refCount;
+    std::atomic<long> m_refCount;
 };

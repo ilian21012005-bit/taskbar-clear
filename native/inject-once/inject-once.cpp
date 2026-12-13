@@ -1,68 +1,100 @@
 // inject-once.cpp — LoadLibrary TaskbarClear.dll into explorer.exe, then exit.
-// No resident process. RunLevel must be Limited (same integrity as Explorer).
+// Supports --logon mode (native retry + bounded log rotation without spawning PowerShell).
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <psapi.h>
-#include <shlwapi.h>
-#include <stdio.h>
+#include "InjectCore.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <string>
+#include <vector>
 
+#pragma comment(lib, "user32.lib")
 #pragma comment(lib, "psapi.lib")
-#pragma comment(lib, "shlwapi.lib")
 
-static void Fail(const char* msg, DWORD err = GetLastError())
+static std::string FormatWin32Error(const char* msg, DWORD err)
 {
-    fprintf(stderr, "ERREUR: %s (GetLastError=%lu)\n", msg, err);
+    char buf[256];
+    _snprintf_s(buf, _TRUNCATE, "ERREUR: %s (GetLastError=%lu)", msg, static_cast<unsigned long>(err));
+    return std::string(buf);
 }
 
-static std::wstring GetDllPath()
+static std::wstring GetExePathDynamic()
 {
-    wchar_t exePath[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
+    std::vector<wchar_t> buf(260);
+    for (;;) {
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return L"";
+        }
+        if (len < buf.size() - 1) {
+            return std::wstring(buf.data(), len);
+        }
+        if (buf.size() >= 32768) {
+            return L"";
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+static std::wstring GetCanonicalPath(const std::wstring& path, bool isDir)
+{
+    DWORD flags = isDir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        flags,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
         return L"";
     }
-    std::wstring path(exePath);
-    size_t slash = path.find_last_of(L"\\/");
+
+    DWORD needed = GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED);
+    if (needed == 0) {
+        CloseHandle(h);
+        return L"";
+    }
+
+    std::wstring out(needed, L'\0');
+    DWORD written = GetFinalPathNameByHandleW(h, &out[0], needed, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (written == 0 || written >= needed) {
+        return L"";
+    }
+    out.resize(written);
+    return StripExtendedPrefix(out);
+}
+
+static bool ResolveTrustedDll(std::wstring& outDllPath)
+{
+    std::wstring exePath = GetExePathDynamic();
+    size_t slash = exePath.find_last_of(L"\\/");
     if (slash == std::wstring::npos) {
-        return L"";
-    }
-    return path.substr(0, slash + 1) + L"TaskbarClear.dll";
-}
-
-static bool IsTrustedDllPath(const std::wstring& dllPath)
-{
-    wchar_t exePath[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
         return false;
     }
 
-    wchar_t exeDir[MAX_PATH];
-    wcscpy_s(exeDir, exePath);
-    if (!PathRemoveFileSpecW(exeDir)) {
+    std::wstring rawExeDir = exePath.substr(0, slash);
+    if (rawExeDir.size() == 2 && rawExeDir[1] == L':') {
+        rawExeDir.push_back(L'\\');
+    }
+    std::wstring rawDllPath = exePath.substr(0, slash + 1) + L"TaskbarClear.dll";
+
+    std::wstring canonicalExeDir = GetCanonicalPath(rawExeDir, true);
+    std::wstring canonicalDll = GetCanonicalPath(rawDllPath, false);
+    if (!ValidateTrustedDllPath(canonicalExeDir, canonicalDll, true)) {
         return false;
     }
-
-    wchar_t resolvedDll[MAX_PATH];
-    if (!GetFullPathNameW(dllPath.c_str(), MAX_PATH, resolvedDll, nullptr)) {
-        return false;
-    }
-
-    if (!PathFileExistsW(resolvedDll)) {
-        return false;
-    }
-
-    if (_wcsicmp(PathFindFileNameW(resolvedDll), L"TaskbarClear.dll") != 0) {
-        return false;
-    }
-
-    wchar_t dllDir[MAX_PATH];
-    wcscpy_s(dllDir, resolvedDll);
-    if (!PathRemoveFileSpecW(dllDir)) {
-        return false;
-    }
-
-    return _wcsicmp(exeDir, dllDir) == 0;
+    outDllPath = canonicalDll;
+    return true;
 }
 
 static DWORD FindExplorerPid()
@@ -78,23 +110,40 @@ static DWORD FindExplorerPid()
 
 static bool AlreadyLoaded(DWORD pid)
 {
+    wchar_t markerName[64];
+    swprintf_s(markerName, L"Local\\TaskbarClear_Loaded_%lu", static_cast<unsigned long>(pid));
+    HANDLE hMarker = OpenEventW(SYNCHRONIZE, FALSE, markerName);
+    if (hMarker) {
+        CloseHandle(hMarker);
+        return true;
+    }
+
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hProcess) {
         return false;
     }
 
-    HMODULE modules[512];
+    std::vector<HMODULE> modules(512);
     DWORD needed = 0;
-    if (!EnumProcessModules(hProcess, modules, sizeof(modules), &needed)) {
-        CloseHandle(hProcess);
-        return false;
+    for (int pass = 0; pass < 3; ++pass) {
+        DWORD capBytes = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
+        if (!EnumProcessModules(hProcess, modules.data(), capBytes, &needed)) {
+            CloseHandle(hProcess);
+            return false;
+        }
+        if (needed <= capBytes || modules.size() >= 16384) {
+            break;
+        }
+        size_t nextCount = static_cast<size_t>(needed / sizeof(HMODULE)) + 64;
+        modules.resize(nextCount > 16384 ? 16384 : nextCount);
     }
 
-    const DWORD count = needed / sizeof(HMODULE);
+    DWORD capBytes = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
+    DWORD count = (std::min)(needed, capBytes) / static_cast<DWORD>(sizeof(HMODULE));
     wchar_t modulePath[MAX_PATH];
     for (DWORD i = 0; i < count; ++i) {
         if (GetModuleFileNameExW(hProcess, modules[i], modulePath, MAX_PATH) &&
-            wcsstr(modulePath, L"TaskbarClear.dll")) {
+            IsTaskbarClearModulePath(modulePath)) {
             CloseHandle(hProcess);
             return true;
         }
@@ -104,7 +153,7 @@ static bool AlreadyLoaded(DWORD pid)
     return false;
 }
 
-static bool Inject(DWORD pid, const std::wstring& dllPath)
+static bool Inject(DWORD pid, const std::wstring& dllPath, std::string& summary)
 {
     HANDLE hProcess = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
@@ -112,30 +161,31 @@ static bool Inject(DWORD pid, const std::wstring& dllPath)
         FALSE,
         pid);
     if (!hProcess) {
-        Fail("OpenProcess(explorer)");
+        summary = FormatWin32Error("OpenProcess(explorer)", GetLastError());
         return false;
     }
 
     size_t bytes = (dllPath.size() + 1) * sizeof(wchar_t);
     LPVOID remote = VirtualAllocEx(hProcess, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote) {
-        Fail("VirtualAllocEx");
+        summary = FormatWin32Error("VirtualAllocEx", GetLastError());
         CloseHandle(hProcess);
         return false;
     }
 
     if (!WriteProcessMemory(hProcess, remote, dllPath.c_str(), bytes, nullptr)) {
-        Fail("WriteProcessMemory");
+        summary = FormatWin32Error("WriteProcessMemory", GetLastError());
         VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
         CloseHandle(hProcess);
         return false;
     }
 
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    auto loadLib = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-        GetProcAddress(k32, "LoadLibraryW"));
+    auto loadLib = k32
+        ? reinterpret_cast<LPTHREAD_START_ROUTINE>(GetProcAddress(k32, "LoadLibraryW"))
+        : nullptr;
     if (!loadLib) {
-        Fail("GetProcAddress(LoadLibraryW)");
+        summary = FormatWin32Error("GetProcAddress(LoadLibraryW)", GetLastError());
         VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
         CloseHandle(hProcess);
         return false;
@@ -143,13 +193,21 @@ static bool Inject(DWORD pid, const std::wstring& dllPath)
 
     HANDLE hThread = CreateRemoteThread(hProcess, nullptr, 0, loadLib, remote, 0, nullptr);
     if (!hThread) {
-        Fail("CreateRemoteThread");
+        summary = FormatWin32Error("CreateRemoteThread", GetLastError());
         VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
         CloseHandle(hProcess);
         return false;
     }
 
-    WaitForSingleObject(hThread, 10000);
+    DWORD waitRes = WaitForSingleObject(hThread, 10000);
+    if (waitRes != WAIT_OBJECT_0) {
+        DWORD err = (waitRes == WAIT_FAILED) ? GetLastError() : WAIT_TIMEOUT;
+        // Intentionally leak `remote` so an in-flight LoadLibraryW thread cannot hit a UAF.
+        CloseHandle(hThread);
+        CloseHandle(hProcess);
+        summary = FormatWin32Error("WaitForSingleObject(LoadLibraryW)", err);
+        return false;
+    }
 
     DWORD exitCode = 0;
     GetExitCodeThread(hThread, &exitCode);
@@ -157,42 +215,196 @@ static bool Inject(DWORD pid, const std::wstring& dllPath)
     VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
     CloseHandle(hProcess);
 
-    if (exitCode == 0) {
-        Fail("LoadLibraryW a retourne NULL dans explorer", 0);
+    if (exitCode == 0 && !AlreadyLoaded(pid)) {
+        summary = "ERREUR: LoadLibraryW a retourne NULL dans explorer (GetLastError=0)";
         return false;
     }
 
-    printf("OK  TaskbarClear injecte dans explorer PID %lu (module=0x%lX), sortie.\n",
-           pid, exitCode);
+    char buf[160];
+    _snprintf_s(
+        buf,
+        _TRUNCATE,
+        "OK  TaskbarClear injecte dans explorer PID %lu (module=0x%lX), sortie.",
+        static_cast<unsigned long>(pid),
+        static_cast<unsigned long>(exitCode));
+    summary = buf;
     return true;
 }
 
-int wmain()
+static int RunSingleAttempt(const std::wstring& dllPath, std::string& summary)
 {
-    std::wstring dll = GetDllPath();
-    if (dll.empty() || !IsTrustedDllPath(dll)) {
-        Fail("TaskbarClear.dll introuvable ou chemin non autorise (bin\\ adjacent a inject-once.exe)", 0);
-        fprintf(stderr, "Cherche uniquement: <dossier de inject-once.exe>\\TaskbarClear.dll\n");
-        return 1;
+    ULONGLONG start = GetTickCount64();
+    DWORD pid = 0;
+    int waitAttempt = 0;
+    while ((pid = FindExplorerPid()) == 0) {
+        if (GetTickCount64() - start >= 30000ULL) {
+            break;
+        }
+        Sleep(ComputeBackoffDelayMs(waitAttempt++));
     }
 
-    // Wait briefly for Shell_TrayWnd at logon
-    DWORD pid = 0;
-    for (int i = 0; i < 60 && pid == 0; ++i) {
-        pid = FindExplorerPid();
-        if (!pid) {
-            Sleep(500);
-        }
-    }
     if (!pid) {
-        Fail("Shell_TrayWnd / explorer introuvable", 0);
+        summary = "ERREUR: Shell_TrayWnd / explorer introuvable (GetLastError=0)";
         return 1;
     }
 
     if (AlreadyLoaded(pid)) {
-        printf("OK  TaskbarClear deja charge dans explorer PID %lu, sortie.\n", pid);
+        char buf[128];
+        _snprintf_s(
+            buf,
+            _TRUNCATE,
+            "OK  TaskbarClear deja charge dans explorer PID %lu, sortie.",
+            static_cast<unsigned long>(pid));
+        summary = buf;
         return 0;
     }
 
-    return Inject(pid, dll) ? 0 : 2;
+    return Inject(pid, dllPath, summary) ? 0 : 2;
+}
+
+static void AppendLogonLine(const std::string& line)
+{
+    wchar_t localAppData[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return;
+    }
+
+    std::wstring dir = std::wstring(localAppData) + L"\\transparent-taskbar";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring logPath = dir + L"\\inject-at-logon.log";
+
+    std::string existing;
+    HANDLE hRead = CreateFileW(
+        logPath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hRead != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(hRead, &size) && size.QuadPart > 65536 && size.QuadPart < 4194304) {
+            existing.resize(static_cast<size_t>(size.QuadPart));
+            DWORD readBytes = 0;
+            if (ReadFile(hRead, &existing[0], static_cast<DWORD>(existing.size()), &readBytes, nullptr)) {
+                existing.resize(readBytes);
+            } else {
+                existing.clear();
+            }
+        }
+        CloseHandle(hRead);
+    }
+
+    if (!existing.empty()) {
+        std::string rotated = RotateLogContent(existing, 65536, 100);
+        HANDLE hTrunc = CreateFileW(
+            logPath.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hTrunc != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            if (!rotated.empty()) {
+                WriteFile(hTrunc, rotated.data(), static_cast<DWORD>(rotated.size()), &written, nullptr);
+            }
+            CloseHandle(hTrunc);
+        }
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char entry[640];
+    int n = _snprintf_s(
+        entry,
+        _TRUNCATE,
+        "%04u-%02u-%02u %02u:%02u:%02u  %s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        line.c_str());
+    if (n <= 0) {
+        return;
+    }
+
+    HANDLE hAppend = CreateFileW(
+        logPath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hAppend != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hAppend, entry, static_cast<DWORD>(n), &written, nullptr);
+        CloseHandle(hAppend);
+    }
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    bool logonMode = false;
+    int maxAttempts = 3;
+    int delaySec = 12;
+
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--logon") == 0) {
+            logonMode = true;
+        } else if (wcscmp(argv[i], L"--attempts") == 0 && i + 1 < argc) {
+            maxAttempts = _wtoi(argv[++i]);
+        } else if (wcscmp(argv[i], L"--delay-sec") == 0 && i + 1 < argc) {
+            delaySec = _wtoi(argv[++i]);
+        }
+    }
+
+    std::wstring dllPath;
+    if (!ResolveTrustedDll(dllPath)) {
+        const char* msg = "TaskbarClear.dll introuvable ou chemin non autorise (bin\\ adjacent a inject-once.exe)";
+        fprintf(stderr, "ERREUR: %s\nCherche uniquement: <dossier de inject-once.exe>\\TaskbarClear.dll\n", msg);
+        if (logonMode) {
+            AppendLogonLine(std::string("ERREUR: ") + msg);
+        }
+        return 1;
+    }
+
+    if (!logonMode) {
+        std::string summary;
+        int rc = RunSingleAttempt(dllPath, summary);
+        if (rc == 0) {
+            printf("%s\n", summary.c_str());
+        } else {
+            fprintf(stderr, "%s\n", summary.c_str());
+        }
+        return rc;
+    }
+
+    return RunRetryLoop(
+        maxAttempts,
+        delaySec,
+        [&](int attempt) -> int {
+            std::string summary;
+            int rc = RunSingleAttempt(dllPath, summary);
+            char logBuf[512];
+            _snprintf_s(
+                logBuf,
+                _TRUNCATE,
+                "attempt=%d/%d exit=%d %s",
+                attempt,
+                maxAttempts < 1 ? 1 : maxAttempts,
+                rc,
+                summary.c_str());
+            AppendLogonLine(logBuf);
+            if (rc == 0) {
+                printf("%s\n", summary.c_str());
+            } else {
+                fprintf(stderr, "%s\n", summary.c_str());
+            }
+            return rc;
+        },
+        [](int sec) {
+            Sleep(static_cast<DWORD>(sec) * 1000u);
+        });
 }

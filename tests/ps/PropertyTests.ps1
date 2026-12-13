@@ -1,0 +1,307 @@
+﻿#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [switch]$RequireNativeBuild
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $root 'scripts\lib.ps1')
+. (Join-Path $root 'visual-clean\visual-clean-core.ps1')
+
+$mustCompile = $RequireNativeBuild -or ($env:GITHUB_ACTIONS -eq 'true')
+$rng = New-Object System.Random 20261213
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw "Assertion failed: $Message" }
+}
+
+Write-Host '=== Property 1: PowerShell 5.1 AST parse + negative mutation ==='
+$psFiles = @(Get-ChildItem -LiteralPath $root -Recurse -Filter *.ps1 | Where-Object {
+    $_.FullName -notmatch '\\\.git\\' -and $_.FullName -notmatch '\\archive\\' -and $_.FullName -notmatch '\\native\\obj\\'
+})
+Assert-True ($psFiles.Count -ge 10) 'Expected at least 10 ps1 files'
+foreach ($f in $psFiles) {
+    $tokens = $null; $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+    Assert-True ($null -eq $errors -or $errors.Count -eq 0) "Syntax error in $($f.FullName)"
+}
+$negErrors = $null; $negTokens = $null
+$null = [Management.Automation.Language.Parser]::ParseInput('function Bad { if ($true) { }', [ref]$negTokens, [ref]$negErrors)
+Assert-True ($negErrors.Count -gt 0) 'Parser must reject broken syntax'
+
+Write-Host '=== Property 2: Test-SubPath sibling prefix & traversal (200 cases) ==='
+$alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789_-'
+for ($i = 0; $i -lt 200; $i++) {
+    $seg = -join (1..6 | ForEach-Object { $alphabet[$rng.Next($alphabet.Length)] })
+    $parent = "C:\base\$seg\bin"
+    Assert-True (Test-SubPath -ChildPath "$parent\inject-once.exe" -ParentDir $parent) "Valid child rejected: $parent"
+    Assert-True (Test-SubPath -ChildPath "$parent\sub\..\inject-once.exe" -ParentDir $parent) 'Normalized child rejected'
+    Assert-True (-not (Test-SubPath -ChildPath "C:\base\$seg\bin-evil\inject-once.exe" -ParentDir $parent)) 'Sibling prefix bypass!'
+    Assert-True (-not (Test-SubPath -ChildPath "$parent\..\bin-evil\inject-once.exe" -ParentDir $parent)) 'Traversal bypass!'
+    Assert-True (-not (Test-SubPath -ChildPath "D:\base\$seg\bin\inject-once.exe" -ParentDir $parent)) 'Cross-drive bypass!'
+}
+
+Write-Host '=== Property 3: Format-UnlockTaskXml escaping & round-trip (200 cases) ==='
+$specials = @('a', 'b', ' ', '&', '<', '>', '"', "'", 'é', '\', '_', '-')
+for ($i = 0; $i -lt 200; $i++) {
+    $tok = -join (1..12 | ForEach-Object { $specials[$rng.Next($specials.Count)] })
+    $desc = "Desc $tok"
+    $user = "DOM$tok\user$tok"
+    $cmd  = "C:\Dir $tok\bin\inject-once.exe"
+    $args = "--logon --tag `"$tok`""
+    $dir  = "C:\Dir $tok\bin"
+    $xmlText = Format-UnlockTaskXml -Description $desc -UserId $user -Command $cmd -Arguments $args -WorkingDirectory $dir -Delay 'PT5S'
+    $doc = [xml]$xmlText
+    Assert-True ($doc.Task.RegistrationInfo.Description -eq $desc) 'Description mismatch'
+    Assert-True ($doc.Task.Triggers.SessionStateChangeTrigger.StateChange -eq 'SessionUnlock') 'StateChange mismatch'
+    Assert-True ($doc.Task.Principals.Principal.RunLevel -eq 'LeastPrivilege') 'RunLevel must be LeastPrivilege'
+    Assert-True ($doc.Task.Principals.Principal.LogonType -eq 'InteractiveToken') 'LogonType mismatch'
+    Assert-True ($doc.Task.Principals.Principal.UserId -eq $user) 'UserId mismatch'
+    Assert-True ($doc.Task.Actions.Exec.Command -eq $cmd) 'Command mismatch'
+    Assert-True ($doc.Task.Actions.Exec.Arguments -eq $args) 'Arguments mismatch'
+    Assert-True ($doc.Task.Actions.Exec.WorkingDirectory -eq $dir) 'WorkingDirectory mismatch'
+}
+
+Write-Host '=== Property 4: Test-ScheduledTaskResultOk (200 cases) ==='
+Assert-True (Test-ScheduledTaskResultOk -LastTaskResult 0) '0 must be OK'
+Assert-True (Test-ScheduledTaskResultOk -LastTaskResult 267011) '267011 must be OK'
+for ($i = 0; $i -lt 200; $i++) {
+    $code = $rng.Next(1, 1000000)
+    if ($code -eq 267011) { $code = 267012 }
+    Assert-True (-not (Test-ScheduledTaskResultOk -LastTaskResult $code)) "Code $code should fail"
+}
+
+Write-Host '=== Property 5: Test-ChecksumManifest anti-vacuous checks ==='
+$tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("ttb-prop-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+try {
+    $f1 = Join-Path $tmpDir 'inject-once.exe'
+    $f2 = Join-Path $tmpDir 'TaskbarClear.dll'
+    [IO.File]::WriteAllBytes($f1, [byte[]](1, 2, 3, 4))
+    [IO.File]::WriteAllBytes($f2, [byte[]](5, 6, 7, 8))
+    $h1 = (Get-FileHash -LiteralPath $f1 -Algorithm SHA256).Hash.ToLowerInvariant()
+    $h2 = (Get-FileHash -LiteralPath $f2 -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest = Join-Path $tmpDir 'CHECKSUMS.sha256'
+
+    @("$h1  inject-once.exe", "$h2  TaskbarClear.dll") | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok 'Valid manifest must pass'
+
+    @('') | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Empty manifest must fail'
+
+    @('# comment only') | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Comment-only manifest must fail'
+
+    @("$h1  inject-once.exe") | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Missing TaskbarClear.dll must fail'
+
+    @('badline') | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Malformed line must fail'
+
+    @("$h1  inject-once.exe", ("0" * 64 + "  TaskbarClear.dll")) | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Mismatch hash must fail'
+
+    Write-Host '=== Property 6: visual-clean lossless Apply->Apply->Restore (100 cases) ==='
+    $specs = Get-VisualCleanRegistrySpec
+    for ($trial = 0; $trial -lt 100; $trial++) {
+        $store = @{}
+        $initial = @{}
+        foreach ($spec in $specs) {
+            $present = ($rng.Next(4) -ne 0)
+            if ($present) {
+                $val = switch ($spec.Type) {
+                    'DWord'  { $rng.Next(0, 5) }
+                    'String' { [string]$rng.Next(0, 500) }
+                    'Binary' {
+                        $b = New-Object byte[] 8
+                        $rng.NextBytes($b)
+                        $b
+                    }
+                }
+                $key = "$($spec.Path)|$($spec.Name)"
+                $store[$key] = $val
+                $initial[$key] = if ($val -is [byte[]]) { [byte[]]$val.Clone() } else { $val }
+            }
+        }
+
+        $refreshHistory = New-Object System.Collections.Generic.List[bool]
+        $ops = @{
+            Read = {
+                param([string]$p, [string]$n)
+                $k = "$p|$n"
+                if ($store.ContainsKey($k)) { return ,$store[$k] }
+                return $null
+            }
+            Write = {
+                param([string]$p, [string]$n, $v, [string]$t)
+                $store["$p|$n"] = if ($v -is [byte[]]) { [byte[]]$v.Clone() } else { $v }
+            }
+            Remove = {
+                param([string]$p, [string]$n)
+                $null = $store.Remove("$p|$n")
+            }
+            Refresh = {
+                param([bool]$en)
+                $refreshHistory.Add($en)
+            }
+        }
+
+        $backupFile = Join-Path $tmpDir "vc-backup-$trial.json"
+        $r1 = Invoke-VisualCleanApply -BackupPath $backupFile -RegOps $ops
+        Assert-True $r1.BackupWritten 'First apply must write backup'
+        $backupSnapshot = Get-Content -LiteralPath $backupFile -Raw -Encoding UTF8
+
+        # Second apply must preserve original backup
+        $r2 = Invoke-VisualCleanApply -BackupPath $backupFile -RegOps $ops
+        Assert-True (-not $r2.BackupWritten) 'Second apply must NOT overwrite backup'
+        $backupAfter = Get-Content -LiteralPath $backupFile -Raw -Encoding UTF8
+        Assert-True ($backupSnapshot -eq $backupAfter) 'Backup modified by second apply'
+        Assert-True ($refreshHistory[0] -eq $false -and $refreshHistory[1] -eq $false) 'Apply must pass EnableEffects=false'
+
+        # Restore must produce exact initial state
+        $null = Invoke-VisualCleanRestore -BackupPath $backupFile -RegOps $ops
+        Assert-True ($refreshHistory[2] -eq $true) 'Restore must pass EnableEffects=true'
+        Assert-True ($store.Count -eq $initial.Count) "Key count mismatch after restore: $($store.Count) vs $($initial.Count)"
+        foreach ($k in $initial.Keys) {
+            Assert-True ($store.ContainsKey($k)) "Missing restored key: $k"
+            $exp = $initial[$k]
+            $act = $store[$k]
+            if ($exp -is [byte[]]) {
+                Assert-True (([Convert]::ToBase64String($exp)) -eq ([Convert]::ToBase64String($act))) "Binary mismatch for $k"
+            }
+            else {
+                Assert-True ("$exp" -eq "$act") "Value mismatch for $k ($exp vs $act)"
+            }
+        }
+    }
+
+    Write-Host '=== Property 7: Invoke-WithRetry & Rotate-LogFile (100 cases) ==='
+    for ($trial = 0; $trial -lt 100; $trial++) {
+        $maxAtt = $rng.Next(1, 6)
+        $delaySec = $rng.Next(0, 10)
+        $seq = @(1..$maxAtt | ForEach-Object { if ($rng.Next(3) -eq 0) { 0 } else { $rng.Next(1, 9) } })
+        $firstZero = [Array]::IndexOf($seq, 0)
+        $script:calls = 0
+        $script:sleeps = 0
+        $rc = Invoke-WithRetry -MaxAttempts $maxAtt -RetryDelaySeconds $delaySec -Action {
+            param([int]$a)
+            $script:calls++
+            return $seq[$a - 1]
+        } -SleepFn {
+            param([int]$s)
+            Assert-True ($s -eq $delaySec) 'Unexpected sleep duration'
+            $script:sleeps++
+        }
+        $expCalls = if ($firstZero -ge 0) { $firstZero + 1 } else { $maxAtt }
+        $expRc = if ($firstZero -ge 0) { 0 } else { $seq[$maxAtt - 1] }
+        Assert-True ($script:calls -eq $expCalls) "Retry call count mismatch"
+        Assert-True ($script:sleeps -eq ($expCalls - 1)) "Retry sleep count mismatch"
+        Assert-True ($rc -eq $expRc) "Retry return code mismatch"
+    }
+
+    $rotLog = Join-Path $tmpDir 'rot.log'
+    1..300 | ForEach-Object { "line-$($_)-" + ('x' * 300) } | Set-Content -LiteralPath $rotLog -Encoding UTF8
+    Rotate-LogFile -Path $rotLog -MaxBytes 4096 -KeepLines 10
+    $kept = @(Get-Content -LiteralPath $rotLog)
+    Assert-True ($kept.Count -eq 10) "Expected 10 rotated lines, got $($kept.Count)"
+    Assert-True ($kept[9] -like 'line-300-*') 'Newest line lost in log rotation'
+}
+finally {
+    if (Test-Path -LiteralPath $tmpDir) {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host '=== Property 8: cl.exe flag ordering (/Fe and /Fo before /link) ==='
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'native\build.cmd'))) 'build.cmd should be removed'
+foreach ($scriptPath in @((Join-Path $root 'native\build.ps1'), (Join-Path $root '.github\workflows\build.yml'))) {
+    $text = Get-Content -LiteralPath $scriptPath -Raw
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '/link\b' -and $line -match '/Fe:') {
+            Assert-True ($line.IndexOf('/Fe:') -lt $line.IndexOf('/link')) "/Fe: after /link in $scriptPath"
+            Assert-True ($line.IndexOf('/Fo:') -lt $line.IndexOf('/link')) "/Fo: after /link in $scriptPath"
+        }
+    }
+}
+
+Write-Host '=== Property 9: Static C++ invariants ==='
+$defText = Get-Content -LiteralPath (Join-Path $root 'native\TaskbarClear\TaskbarClear.def') -Raw
+Assert-True ($defText -notmatch 'SetTaskbar|GetTaskbarTAPVersion') 'Dead IPC exports still in TaskbarClear.def'
+$cppText = Get-Content -LiteralPath (Join-Path $root 'native\TaskbarClear\TaskbarClear.cpp') -Raw
+Assert-True ($cppText -notmatch 'WH_CALLWNDPROC|SetWindowsHookEx') 'Broken WH_CALLWNDPROC hook still present'
+Assert-True ($cppText -match 'E_POINTER' -and $cppText -match 'SRWLOCK') 'Missing COM safety checks'
+$injText = Get-Content -LiteralPath (Join-Path $root 'native\inject-once\inject-once.cpp') -Raw
+Assert-True ($injText -notmatch 'HMODULE modules\[512\]') 'Fixed stack modules[512] still present'
+Assert-True ($injText -match 'WAIT_OBJECT_0' -and $injText -match 'GetFinalPathNameByHandleW') 'Missing inject-once safety guards'
+foreach ($hdrRel in @('native\TaskbarClear\TaskbarClear.h', 'native\TaskbarClear\TaskbarClearCore.h')) {
+    $hdrText = Get-Content -LiteralPath (Join-Path $root $hdrRel) -Raw
+    Assert-True ($hdrText -match '(?m)^#ifndef WIN32_LEAN_AND_MEAN\r?\n#define WIN32_LEAN_AND_MEAN') "Unguarded WIN32_LEAN_AND_MEAN in $hdrRel"
+}
+$propCppText = Get-Content -LiteralPath (Join-Path $root 'tests\cpp\property_tests.cpp') -Raw
+Assert-True ($propCppText -notmatch '(?m)\bel\.(Name|Type)\s*=\s*L"') 'Raw wide literal assigned to BSTR field in property_tests.cpp'
+
+Write-Host '=== Property 10: Native MSVC /W4 build + C++ property tests + dumpbin ==='
+$vcvarsCandidates = @(
+    "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    "${env:ProgramFiles}\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+)
+$vcvars = $vcvarsCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$inDevShell = [bool]$env:VCToolsInstallDir -and [bool]$env:WindowsSdkDir
+
+$hasSdk = $false
+if ($inDevShell) {
+    $hasSdk = $true
+}
+elseif ($vcvars) {
+    $sdkProbe = cmd /c "call `"$vcvars`" >nul 2>&1 && echo %WindowsSdkDir%"
+    if ($sdkProbe -and $sdkProbe.Trim() -ne '' -and $sdkProbe.Trim() -ne '%WindowsSdkDir%' -and (Test-Path -LiteralPath (Join-Path $sdkProbe.Trim() 'Include'))) {
+        $hasSdk = $true
+    }
+}
+
+if (-not $hasSdk) {
+    if ($mustCompile) {
+        throw 'Windows SDK Include/Lib missing while native build is required.'
+    }
+    Write-Host 'SKIP: Native MSVC compilation + dumpbin (Windows SDK Include/Lib not installed locally; enforced in CI)'
+}
+else {
+    $testOut = Join-Path $root 'native\obj\test'
+    New-Item -ItemType Directory -Force -Path $testOut | Out-Null
+    $srcDir = Join-Path $root 'native\TaskbarClear'
+    $injDir = Join-Path $root 'native\inject-once'
+    $propCpp = Join-Path $root 'tests\cpp\property_tests.cpp'
+    $vcvarsLine = if ($vcvars) { "call `"$vcvars`"`r`nif errorlevel 1 exit /b 1" } else { 'rem dev shell' }
+    $cmdPath = Join-Path $testOut 'run-native-tests.cmd'
+@"
+@echo off
+$vcvarsLine
+cl.exe /nologo /LD /EHsc /O2 /MD /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /I"$srcDir" "$srcDir\TaskbarClear.cpp" /Fe:"$testOut\TaskbarClear.test.dll" /Fo:"$testOut\TaskbarClear.obj" /link /DEF:"$srcDir\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
+if errorlevel 1 exit /b 1
+cl.exe /nologo /EHsc /O2 /MD /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /I"$injDir" "$injDir\inject-once.cpp" /Fe:"$testOut\inject-once.test.exe" /Fo:"$testOut\inject-once.obj" /link /MACHINE:X64 user32.lib psapi.lib
+if errorlevel 1 exit /b 1
+cl.exe /nologo /EHsc /O2 /MD /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /DWIN32 /DNDEBUG /I"$srcDir" /I"$injDir" "$propCpp" /Fe:"$testOut\property_tests.exe" /Fo:"$testOut\property_tests.obj" /link /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
+if errorlevel 1 exit /b 1
+"$testOut\property_tests.exe"
+if errorlevel 1 exit /b 1
+dumpbin /nologo /imports "$testOut\TaskbarClear.test.dll" > "$testOut\imports.txt"
+if errorlevel 1 exit /b 1
+dumpbin /nologo /exports "$testOut\TaskbarClear.test.dll" > "$testOut\exports.txt"
+if errorlevel 1 exit /b 1
+"@ | Set-Content -Path $cmdPath -Encoding ASCII
+
+    cmd /c $cmdPath
+    Assert-True ($LASTEXITCODE -eq 0) "Native test build/run failed ($LASTEXITCODE)"
+
+    $imports = Get-Content -LiteralPath (Join-Path $testOut 'imports.txt') -Raw
+    Assert-True ($imports -notmatch '_wfsopen|SHGetFolderPathW|CreateFileW|WriteFile') 'Release DLL must have zero log/disk I/O imports'
+    $exports = Get-Content -LiteralPath (Join-Path $testOut 'exports.txt') -Raw
+    Assert-True ($exports -match 'DllGetClassObject' -and $exports -match 'DllCanUnloadNow') 'Expected COM exports missing'
+    Assert-True ($exports -notmatch 'SetTaskbar|GetTaskbarTAPVersion') 'Dead IPC exports present in DLL'
+}
+
+Write-Host 'ALL POWERSHELL PROPERTY TESTS PASSED'

@@ -51,7 +51,7 @@ $tmp = Join-Path $env:TEMP 'build-taskbarclear.cmd'
 @"
 @echo off
 $vcvarsLine
-cl.exe /nologo /LD /EHsc /O2 /MD /W3 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /I"$src" "$src\TaskbarClear.cpp" /Fe:"$out\TaskbarClear_new.dll" /Fo:"$obj\\" /link /DEF:"$src\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib shlwapi.lib shell32.lib WindowsApp.lib
+cl.exe /nologo /LD /EHsc /O2 /MD /W4 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /I"$src" "$src\TaskbarClear.cpp" /Fe:"$out\TaskbarClear_new.dll" /Fo:"$obj\\" /link /DEF:"$src\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
 if errorlevel 1 exit /b 1
 if exist "$out\TaskbarClear.dll" del /f "$out\TaskbarClear.dll" 2>nul
 if exist "$out\TaskbarClear.dll" (
@@ -59,7 +59,7 @@ if exist "$out\TaskbarClear.dll" (
 ) else (
   move /y "$out\TaskbarClear_new.dll" "$out\TaskbarClear.dll" >nul
 )
-cl.exe /nologo /EHsc /O2 /MD /W3 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE "$inj\inject-once.cpp" /Fe:"$out\inject-once_new.exe" /Fo:"$obj\inject-once.obj" /link /MACHINE:X64 user32.lib psapi.lib shlwapi.lib
+cl.exe /nologo /EHsc /O2 /MD /W4 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /I"$inj" "$inj\inject-once.cpp" /Fe:"$out\inject-once_new.exe" /Fo:"$obj\inject-once.obj" /link /MACHINE:X64 user32.lib psapi.lib
 if errorlevel 1 exit /b 1
 move /y "$out\inject-once_new.exe" "$out\inject-once.exe" >nul
 if errorlevel 1 exit /b 1

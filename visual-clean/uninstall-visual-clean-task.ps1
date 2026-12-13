@@ -9,9 +9,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$taskName = 'VisualClean-Once'
+$root = Split-Path -Parent $here
+. (Join-Path $root 'scripts\lib.ps1')
 
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+$taskName = 'VisualClean-Once'
+Remove-ScheduledTaskSafe -TaskName $taskName
 Write-Host "Tache supprimee : $taskName"
 
 if ($RestoreDefaults) {
@@ -19,11 +21,7 @@ if ($RestoreDefaults) {
     if (-not (Test-Path -LiteralPath $restoreScript)) {
         throw "Script introuvable : $restoreScript"
     }
-
-    $args = @('-File', $restoreScript)
-    if ($RestartExplorer) {
-        $args += '-RestartExplorer'
-    }
-
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass @args
+    $restoreArgs = @{}
+    if ($RestartExplorer) { $restoreArgs['RestartExplorer'] = $true }
+    & $restoreScript @restoreArgs
 }
