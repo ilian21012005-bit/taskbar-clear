@@ -39,33 +39,70 @@ if ((Split-Path -Leaf $PSScriptRoot) -ne 'native') {
     $root = Split-Path -Parent $native
 }
 
+. (Join-Path $native 'build-config.ps1')
+
 $src = Join-Path $native 'TaskbarClear'
 $inj = Join-Path $native 'inject-once'
 $out = Join-Path $root 'bin'
 $obj = Join-Path $native 'obj'
 New-Item -ItemType Directory -Force -Path $out, $obj | Out-Null
+Get-ChildItem -LiteralPath $obj -Filter 'TaskbarClear.locked.*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+}
 
 $vcvarsLine = if ($vcvars) { "call `"$vcvars`"`r`nif errorlevel 1 exit /b 1" } else { "rem MSVC deja dans PATH (Developer Shell)" }
+$clDll = Format-TaskbarClearClCommand -SrcDir $src -OutDll "$out\TaskbarClear_new.dll" -ObjFile "$obj\TaskbarClear.obj"
+$clExe = Format-InjectOnceClCommand -InjDir $inj -OutExe "$out\inject-once_new.exe" -ObjFile "$obj\inject-once.obj"
 
-$tmp = Join-Path $env:TEMP 'build-taskbarclear.cmd'
+$tmp = Join-Path $obj 'build-taskbarclear.cmd'
 @"
 @echo off
 $vcvarsLine
-cl.exe /nologo /LD /EHsc /O2 /MD /W4 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /I"$src" "$src\TaskbarClear.cpp" /Fe:"$out\TaskbarClear_new.dll" /Fo:"$obj\\" /link /DEF:"$src\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
+$clDll
 if errorlevel 1 exit /b 1
-if exist "$out\TaskbarClear.dll" del /f "$out\TaskbarClear.dll" 2>nul
-if exist "$out\TaskbarClear.dll" (
-  echo [BUILD] WARN TaskbarClear.dll verrouillee - binaire dans TaskbarClear_new.dll
-) else (
-  move /y "$out\TaskbarClear_new.dll" "$out\TaskbarClear.dll" >nul
-)
-cl.exe /nologo /EHsc /O2 /MD /W4 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /I"$inj" "$inj\inject-once.cpp" /Fe:"$out\inject-once_new.exe" /Fo:"$obj\inject-once.obj" /link /MACHINE:X64 user32.lib psapi.lib
+$clExe
 if errorlevel 1 exit /b 1
 move /y "$out\inject-once_new.exe" "$out\inject-once.exe" >nul
 if errorlevel 1 exit /b 1
 echo BUILD_OK
 "@ | Set-Content -Path $tmp -Encoding ASCII
 
-cmd /c $tmp
-if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
+try {
+    cmd /c $tmp
+    if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
+}
+finally {
+    if (Test-Path -LiteralPath $tmp) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$dllFinal = Join-Path $out 'TaskbarClear.dll'
+$dllNew = Join-Path $out 'TaskbarClear_new.dll'
+if (Test-Path -LiteralPath $dllFinal) {
+    $deleted = $false
+    try {
+        Remove-Item -LiteralPath $dllFinal -Force -ErrorAction Stop
+        $deleted = $true
+    }
+    catch {
+        $deleted = $false
+    }
+    if (-not $deleted) {
+        $lockedBackup = Join-Path $obj ("TaskbarClear.locked.{0}.dll" -f ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
+        try {
+            Move-Item -LiteralPath $dllFinal -Destination $lockedBackup -Force -ErrorAction Stop
+            $deleted = $true
+        }
+        catch {
+            Write-Warning "TaskbarClear.dll verrouillee ($($_.Exception.Message)) - binaire dans TaskbarClear_new.dll"
+        }
+    }
+    if ($deleted) {
+        Move-Item -LiteralPath $dllNew -Destination $dllFinal -Force
+    }
+}
+else {
+    Move-Item -LiteralPath $dllNew -Destination $dllFinal -Force
+}
 Get-Item "$out\TaskbarClear.dll", "$out\inject-once.exe" | Format-Table Name, Length, LastWriteTime

@@ -13,6 +13,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+    throw "Tag de release invalide : $Tag"
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin'
 

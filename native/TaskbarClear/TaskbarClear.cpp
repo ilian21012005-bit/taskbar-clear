@@ -17,20 +17,26 @@
 #include <share.h>
 #pragma comment(lib, "shell32.lib")
 
+static SRWLOCK g_logLock = SRWLOCK_INIT;
 static FILE* g_logFile = nullptr;
 
 static void DebugLog(const char* fmt, ...)
 {
+    AcquireSRWLockExclusive(&g_logLock);
     if (!g_logFile) {
         wchar_t path[MAX_PATH];
         if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, path))) {
+            ReleaseSRWLockExclusive(&g_logLock);
             return;
         }
         wcscat_s(path, L"\\transparent-taskbar");
         CreateDirectoryW(path, nullptr);
         wcscat_s(path, L"\\TaskbarClear.log");
         g_logFile = _wfsopen(path, L"a+", _SH_DENYNO);
-        if (!g_logFile) return;
+        if (!g_logFile) {
+            ReleaseSRWLockExclusive(&g_logLock);
+            return;
+        }
     }
     va_list args;
     va_start(args, fmt);
@@ -38,6 +44,7 @@ static void DebugLog(const char* fmt, ...)
     va_end(args);
     fprintf(g_logFile, "\n");
     fflush(g_logFile);
+    ReleaseSRWLockExclusive(&g_logLock);
 }
 #endif
 
@@ -59,6 +66,7 @@ static void SignalTapReady()
 #ifndef TASKBARCLEAR_UNIT_TEST
 
 static HANDLE g_loadedMarkerEvent = nullptr;
+static std::atomic<bool> g_selfInjectStarted(false);
 
 static HANDLE EnsureTapReadyEvent()
 {
@@ -80,6 +88,28 @@ static void ResetTapReady()
     ReleaseSRWLockShared(&g_tapEventLock);
 }
 
+static void CloseTapReadyEvent()
+{
+    AcquireSRWLockExclusive(&g_tapEventLock);
+    HANDLE h = g_tapReadyEvent;
+    g_tapReadyEvent = nullptr;
+    ReleaseSRWLockExclusive(&g_tapEventLock);
+    if (h) {
+        CloseHandle(h);
+    }
+}
+
+static void CloseLoadedMarkerEvent()
+{
+    AcquireSRWLockExclusive(&g_tapEventLock);
+    HANDLE h = g_loadedMarkerEvent;
+    g_loadedMarkerEvent = nullptr;
+    ReleaseSRWLockExclusive(&g_tapEventLock);
+    if (h) {
+        CloseHandle(h);
+    }
+}
+
 typedef HRESULT(WINAPI* PFN_InitializeXamlDiagnosticsEx)(
     LPCWSTR endPointName,
     DWORD pid,
@@ -92,6 +122,7 @@ typedef HRESULT(WINAPI* PFN_InitializeXamlDiagnosticsEx)(
 struct IxdeAttemptCtx {
     std::atomic<long> refs;
     PFN_InitializeXamlDiagnosticsEx pfn;
+    HMODULE hWux;
     wchar_t conn[64];
     DWORD pid;
     wchar_t dllPath[MAX_PATH];
@@ -99,13 +130,22 @@ struct IxdeAttemptCtx {
 
     IxdeAttemptCtx(
         PFN_InitializeXamlDiagnosticsEx fn,
+        HMODULE moduleRef,
         const wchar_t* endpoint,
         DWORD processId,
         const wchar_t* path)
-        : refs(2), pfn(fn), pid(processId), hr(E_FAIL)
+        : refs(2), pfn(fn), hWux(moduleRef), pid(processId), hr(E_FAIL)
     {
         wcscpy_s(conn, endpoint);
         wcscpy_s(dllPath, path);
+    }
+
+    ~IxdeAttemptCtx()
+    {
+        if (hWux) {
+            FreeLibrary(hWux);
+            hWux = nullptr;
+        }
     }
 
     void Release()
@@ -119,9 +159,14 @@ struct IxdeAttemptCtx {
 static DWORD WINAPI IxdeWorkerProc(LPVOID param)
 {
     auto* ctx = static_cast<IxdeAttemptCtx*>(param);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT hr = ctx->pfn(ctx->conn, ctx->pid, nullptr, ctx->dllPath, CLSID_TaskbarTAPSite, nullptr);
     ctx->hr.store(hr, std::memory_order_release);
+    if (SUCCEEDED(hrCo)) {
+        CoUninitialize();
+    }
     ctx->Release();
+    --g_refCount;
     return 0;
 }
 
@@ -129,18 +174,29 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
 {
     struct RefGuard {
         std::atomic<long>& count;
-        explicit RefGuard(std::atomic<long>& c) : count(c) { ++count; }
+        explicit RefGuard(std::atomic<long>& c) : count(c) {}
         ~RefGuard() { --count; }
     } guard(g_refCount);
+
+    struct TapReadyEventGuard {
+        ~TapReadyEventGuard() { CloseTapReadyEvent(); }
+    } tapReadyGuard;
 
     DebugLog("=== SelfInjectThread started ===");
 
     DWORD pid = GetCurrentProcessId();
+    AcquireSRWLockExclusive(&g_tapEventLock);
     if (!g_loadedMarkerEvent) {
         wchar_t markerName[64];
-        swprintf_s(markerName, L"Local\\TaskbarClear_Loaded_%lu", static_cast<unsigned long>(pid));
-        g_loadedMarkerEvent = CreateEventW(nullptr, TRUE, TRUE, markerName);
+        if (FormatPrefixUIntW(
+                markerName,
+                sizeof(markerName) / sizeof(markerName[0]),
+                L"Local\\TaskbarClear_Loaded_",
+                static_cast<unsigned long>(pid))) {
+            g_loadedMarkerEvent = CreateEventW(nullptr, TRUE, TRUE, markerName);
+        }
     }
+    ReleaseSRWLockExclusive(&g_tapEventLock);
 
     wchar_t dllPath[MAX_PATH];
     DWORD len = GetModuleFileNameW(g_hModule, dllPath, MAX_PATH);
@@ -163,24 +219,49 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
 
     HANDLE readyEvent = EnsureTapReadyEvent();
     HRESULT hr = E_FAIL;
+    ULONGLONG startMs = GetTickCount64();
+    unsigned int consecutiveTimeouts = 0;
 
-    for (unsigned int attempt = 1; attempt <= 60; ++attempt) {
+    for (unsigned int attempt = 1;; ++attempt) {
         wchar_t connName[64];
-        swprintf_s(connName, L"VisualDiagConnection%u", attempt);
+        if (!FormatPrefixUIntW(
+                connName,
+                sizeof(connName) / sizeof(connName[0]),
+                L"VisualDiagConnection",
+                static_cast<unsigned long>(attempt))) {
+            hr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+            break;
+        }
 
         ResetTapReady();
 
-        auto* ctx = new (std::nothrow) IxdeAttemptCtx(pfnIXDE, connName, pid, dllPath);
+        HMODULE workerWux = nullptr;
+        if (!GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(pfnIXDE),
+                &workerWux)) {
+            workerWux = nullptr;
+        }
+
+        auto* ctx = new (std::nothrow) IxdeAttemptCtx(pfnIXDE, workerWux, connName, pid, dllPath);
         if (!ctx) {
+            if (workerWux) {
+                FreeLibrary(workerWux);
+            }
             hr = E_OUTOFMEMORY;
             break;
         }
 
+        ++g_refCount;
         HANDLE hThread = CreateThread(nullptr, 0, IxdeWorkerProc, ctx, 0, nullptr);
         if (!hThread) {
+            --g_refCount;
             hr = HRESULT_FROM_WIN32(GetLastError());
             ctx->Release();
             ctx->Release();
+            if (!ShouldContinueIxdeRetries(attempt, consecutiveTimeouts, GetTickCount64() - startMs)) {
+                break;
+            }
             Sleep(500);
             continue;
         }
@@ -193,7 +274,7 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
         bool siteReady = false;
         if (readyEvent) {
             HANDLE waits[2] = { readyEvent, hThread };
-            DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, 35000);
+            DWORD waitRes = WaitForMultipleObjects(2, waits, FALSE, 15000);
             if (waitRes == WAIT_OBJECT_0) {
                 siteReady = true;
                 hr = S_OK;
@@ -208,7 +289,7 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
                 hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
             }
         } else {
-            if (WaitForSingleObject(hThread, 35000) == WAIT_OBJECT_0) {
+            if (WaitForSingleObject(hThread, 15000) == WAIT_OBJECT_0) {
                 hr = ctx->hr.load(std::memory_order_acquire);
             } else {
                 hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
@@ -224,7 +305,16 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
             break;
         }
 
+        if (hr == HRESULT_FROM_WIN32(WAIT_TIMEOUT)) {
+            ++consecutiveTimeouts;
+        } else {
+            consecutiveTimeouts = 0;
+        }
+
         DebugLog("IXDE attempt %u failed: 0x%08X", attempt, hr);
+        if (!ShouldContinueIxdeRetries(attempt, consecutiveTimeouts, GetTickCount64() - startMs)) {
+            break;
+        }
         Sleep(500);
     }
 
@@ -232,23 +322,33 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
     return static_cast<DWORD>(hr);
 }
 
-BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID lpvReserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         g_hModule = hInstance;
         DisableThreadLibraryCalls(hInstance);
 
-        HANDLE hThread = CreateThread(nullptr, 0, SelfInjectThread, nullptr, 0, nullptr);
-        if (hThread) {
-            CloseHandle(hThread);
+        if (!g_selfInjectStarted.exchange(true, std::memory_order_acq_rel)) {
+            ++g_refCount;
+            HANDLE hThread = CreateThread(nullptr, 0, SelfInjectThread, nullptr, 0, nullptr);
+            if (hThread) {
+                CloseHandle(hThread);
+            } else {
+                --g_refCount;
+                g_selfInjectStarted.store(false, std::memory_order_release);
+            }
         }
+    } else if (reason == DLL_PROCESS_DETACH && lpvReserved == nullptr) {
+        CloseTapReadyEvent();
+        CloseLoadedMarkerEvent();
     }
     return TRUE;
 }
 
 #endif // TASKBARCLEAR_UNIT_TEST
 
-STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
+_Check_return_
+STDAPI DllGetClassObject(_In_ REFCLSID rclsid, _In_ REFIID riid, _Outptr_ LPVOID FAR* ppv)
 {
     if (!ppv) {
         return E_POINTER;
@@ -266,9 +366,12 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
     return CLASS_E_CLASSNOTAVAILABLE;
 }
 
-STDAPI DllCanUnloadNow()
+static std::atomic<long> g_serverLocks(0);
+
+__control_entrypoint(DllExport)
+STDAPI DllCanUnloadNow(void)
 {
-    return (g_refCount.load(std::memory_order_acquire) == 0) ? S_OK : S_FALSE;
+    return (g_refCount.load(std::memory_order_acquire) <= 0) ? S_OK : S_FALSE;
 }
 
 TaskbarTAPFactory::TaskbarTAPFactory() : m_refCount(1)
@@ -326,9 +429,17 @@ HRESULT TaskbarTAPFactory::CreateInstance(IUnknown* pOuter, REFIID riid, void** 
 HRESULT TaskbarTAPFactory::LockServer(BOOL fLock)
 {
     if (fLock) {
+        g_serverLocks.fetch_add(1, std::memory_order_acq_rel);
         ++g_refCount;
     } else {
-        --g_refCount;
+        long cur = g_serverLocks.load(std::memory_order_acquire);
+        while (cur > 0 &&
+               !g_serverLocks.compare_exchange_weak(
+                   cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+        if (cur > 0) {
+            --g_refCount;
+        }
     }
     return S_OK;
 }
@@ -345,7 +456,10 @@ TaskbarTAPSite::TaskbarTAPSite()
 
 TaskbarTAPSite::~TaskbarTAPSite()
 {
-    if (m_pWatcher) m_pWatcher->Release();
+    if (m_pWatcher) {
+        m_pWatcher->Detach();
+        m_pWatcher->Release();
+    }
     if (m_pTreeService) m_pTreeService->Release();
     if (m_pSite) m_pSite->Release();
     --g_refCount;
@@ -387,10 +501,14 @@ struct AdviseArgs {
 static DWORD WINAPI AdviseVisualTreeThreadProc(LPVOID param)
 {
     auto* args = static_cast<AdviseArgs*>(param);
-    args->service->AdviseVisualTreeChange(args->watcher);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    args->watcher->AdviseIfActive(args->service);
     args->watcher->Release();
     args->service->Release();
     delete args;
+    if (SUCCEEDED(hrCo)) {
+        CoUninitialize();
+    }
     --g_refCount;
     return 0;
 }
@@ -412,7 +530,10 @@ HRESULT TaskbarTAPSite::SetSite(IUnknown* pUnkSite)
     m_pWatcher = nullptr;
     ReleaseSRWLockExclusive(&m_lock);
 
-    if (oldWatcher) oldWatcher->Release();
+    if (oldWatcher) {
+        oldWatcher->Detach();
+        oldWatcher->Release();
+    }
     if (oldService) oldService->Release();
     if (oldSite) oldSite->Release();
 
@@ -445,12 +566,17 @@ HRESULT TaskbarTAPSite::SetSite(IUnknown* pUnkSite)
     m_pWatcher = pWatcher;
     ReleaseSRWLockExclusive(&m_lock);
 
-    if (oldWatcher) oldWatcher->Release();
+    if (oldWatcher) {
+        oldWatcher->Detach();
+        oldWatcher->Release();
+    }
     if (oldService) oldService->Release();
     if (oldSite) oldSite->Release();
 
-    auto* advise = new (std::nothrow) AdviseArgs{ pService, pWatcher };
+    auto* advise = new (std::nothrow) AdviseArgs();
     if (advise) {
+        advise->service = pService;
+        advise->watcher = pWatcher;
         pService->AddRef();
         pWatcher->AddRef();
         ++g_refCount;
@@ -495,7 +621,8 @@ VisualTreeWatcher::VisualTreeWatcher(IVisualTreeService3* pService)
     : m_refCount(1),
       m_pService(pService),
       m_opacityPropIndex(UINT_MAX),
-      m_fillPropIndex(UINT_MAX)
+      m_fillPropIndex(UINT_MAX),
+      m_state(StateIdle)
 {
     ++g_refCount;
     if (m_pService) {
@@ -509,6 +636,32 @@ VisualTreeWatcher::~VisualTreeWatcher()
         m_pService->Release();
     }
     --g_refCount;
+}
+
+void VisualTreeWatcher::AdviseIfActive(IVisualTreeService3* pService)
+{
+    if (!pService || m_state.load(std::memory_order_acquire) == StateDetached) {
+        return;
+    }
+    HRESULT hr = pService->AdviseVisualTreeChange(this);
+    if (SUCCEEDED(hr)) {
+        int expected = StateIdle;
+        if (!m_state.compare_exchange_strong(
+                expected,
+                StateAdvised,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            pService->UnadviseVisualTreeChange(this);
+        }
+    }
+}
+
+void VisualTreeWatcher::Detach()
+{
+    int prev = m_state.exchange(StateDetached, std::memory_order_acq_rel);
+    if (prev == StateAdvised && m_pService != nullptr) {
+        m_pService->UnadviseVisualTreeChange(this);
+    }
 }
 
 HRESULT VisualTreeWatcher::QueryInterface(REFIID riid, void** ppv)
@@ -546,6 +699,9 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(
     VisualElement element,
     VisualMutationType mutationType)
 {
+    if (m_state.load(std::memory_order_acquire) == StateDetached) {
+        return S_OK;
+    }
     if (mutationType == Add && IsTargetTaskbarRect(element.Name, element.Type)) {
         DebugLog("Found element: name='%ls' type='%ls' handle=%llu",
             element.Name, element.Type, static_cast<unsigned long long>(element.Handle));

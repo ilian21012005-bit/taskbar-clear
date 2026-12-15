@@ -21,3 +21,7 @@ Thumbs.db
 Desktop.ini
 .vs/
 *.user
+
+# Local AI tooling
+.ai/
+AGENTS.md

@@ -67,6 +67,8 @@ function Format-UnlockTaskXml {
     </Principal>
   </Principals>
   <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
@@ -156,7 +158,7 @@ function Remove-ScheduledTaskSafe {
         return
     }
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    cmd /c "schtasks /Delete /TN `"$TaskName`" /F >nul 2>nul" | Out-Null
+    & schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         throw "Impossible de supprimer la tache existante '$TaskName' (acces refuse). Relance ce script une fois en Administrateur pour remplacer l'ancienne tache."
     }

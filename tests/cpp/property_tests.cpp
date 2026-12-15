@@ -88,6 +88,8 @@ struct FakeTreeService {
     bool failCreate = false;
     bool failSetOnce = false;
     bool staleIndices = false;
+    bool omitFill = false;
+    bool omitOpacity = false;
 
     int getChainCalls = 0;
     int setOpacityCalls = 0;
@@ -125,11 +127,11 @@ struct FakeTreeService {
         (*ppValues)[0].Value = SysAllocString(L"100");
 
         (*ppValues)[1].Index = activeOpacityIdx;
-        (*ppValues)[1].PropertyName = SysAllocString(L"Opacity");
+        (*ppValues)[1].PropertyName = SysAllocString(omitOpacity ? L"Width2" : L"Opacity");
         (*ppValues)[1].Value = SysAllocString(L"1");
 
         (*ppValues)[2].Index = activeFillIdx;
-        (*ppValues)[2].PropertyName = SysAllocString(L"Fill");
+        (*ppValues)[2].PropertyName = SysAllocString(omitFill ? L"Height" : L"Fill");
         (*ppValues)[2].Value = SysAllocString(L"#FFFFFFFF");
 
         return S_OK;
@@ -198,11 +200,69 @@ static void TestZeroAllocHotPath()
     PROP_ASSERT(!IsTargetTaskbarRect(el.Name, el.Type));
     PROP_ASSERT(watcher.OnVisualTreeChange(ParentChildRelation{}, el, Add) == S_OK);
 
+    const wchar_t* edgeNames[] = {
+        L"B", L"Background", L"BackgroundFill2", L"BackgroundStroke2", L"BackgroundF", L""
+    };
+    el.Type = const_cast<BSTR>(L"Windows.UI.Xaml.Shapes.Rectangle");
+    for (const wchar_t* edge : edgeNames) {
+        el.Name = const_cast<BSTR>(edge);
+        PROP_ASSERT(!IsTargetTaskbarRect(el.Name, el.Type));
+        PROP_ASSERT(watcher.OnVisualTreeChange(ParentChildRelation{}, el, Add) == S_OK);
+    }
+
     g_trackAllocs.store(false, std::memory_order_release);
     PROP_ASSERT(g_allocCount.load(std::memory_order_relaxed) == 0);
 
     PROP_ASSERT(IsTargetTaskbarRect(L"BackgroundFill", L"Windows.UI.Xaml.Shapes.Rectangle"));
     PROP_ASSERT(IsTargetTaskbarRect(L"BackgroundStroke", L"Windows.UI.Xaml.Shapes.Rectangle"));
+}
+
+static void TestFormatPrefixUIntW()
+{
+    wchar_t buf[64];
+
+    g_allocCount.store(0, std::memory_order_relaxed);
+    g_trackAllocs.store(true, std::memory_order_release);
+
+    PROP_ASSERT(FormatPrefixUIntW(buf, sizeof(buf) / sizeof(buf[0]), L"VisualDiagConnection", 0));
+    PROP_ASSERT(wcscmp(buf, L"VisualDiagConnection0") == 0);
+
+    PROP_ASSERT(FormatPrefixUIntW(buf, sizeof(buf) / sizeof(buf[0]), L"VisualDiagConnection", 1));
+    PROP_ASSERT(wcscmp(buf, L"VisualDiagConnection1") == 0);
+
+    PROP_ASSERT(FormatPrefixUIntW(buf, sizeof(buf) / sizeof(buf[0]), L"Local\\TaskbarClear_Loaded_", 42));
+    PROP_ASSERT(wcscmp(buf, L"Local\\TaskbarClear_Loaded_42") == 0);
+
+    PROP_ASSERT(FormatPrefixUIntW(buf, sizeof(buf) / sizeof(buf[0]), L"P", 65535));
+    PROP_ASSERT(wcscmp(buf, L"P65535") == 0);
+
+    PROP_ASSERT(FormatPrefixUIntW(buf, sizeof(buf) / sizeof(buf[0]), L"Max=", ULONG_MAX));
+    wchar_t expectedMax[64];
+    swprintf_s(expectedMax, L"Max=%lu", ULONG_MAX);
+    PROP_ASSERT(wcscmp(buf, expectedMax) == 0);
+
+    // Exact fit: "ab" (2) + "42" (2) + '\0' (1) = 5
+    wchar_t exact[5];
+    PROP_ASSERT(FormatPrefixUIntW(exact, 5, L"ab", 42));
+    PROP_ASSERT(wcscmp(exact, L"ab42") == 0);
+
+    // One char short -> must fail and NUL-terminate
+    wchar_t tooSmall[4];
+    PROP_ASSERT(!FormatPrefixUIntW(tooSmall, 4, L"ab", 42));
+    PROP_ASSERT(tooSmall[0] == L'\0');
+
+    // Prefix alone overflows capacity
+    PROP_ASSERT(!FormatPrefixUIntW(tooSmall, 3, L"abcd", 1));
+    PROP_ASSERT(tooSmall[0] == L'\0');
+
+    // Invalid args
+    PROP_ASSERT(!FormatPrefixUIntW(nullptr, 10, L"a", 1));
+    PROP_ASSERT(!FormatPrefixUIntW(buf, 0, L"a", 1));
+    PROP_ASSERT(!FormatPrefixUIntW(buf, 10, nullptr, 1));
+    PROP_ASSERT(buf[0] == L'\0');
+
+    g_trackAllocs.store(false, std::memory_order_release);
+    PROP_ASSERT(g_allocCount.load(std::memory_order_relaxed) == 0);
 }
 
 static void TestApplyClearFuzz()
@@ -236,6 +296,32 @@ static void TestApplyClearFuzz()
         PROP_ASSERT(flIdx.load() == svc.activeFillIdx);
     }
 
+    // Graceful degradation on future Windows 11 builds missing Fill or Opacity
+    {
+        FakeTreeService onlyOpacity;
+        onlyOpacity.omitFill = true;
+        std::atomic<unsigned int> op1(UINT_MAX);
+        std::atomic<unsigned int> fl1(UINT_MAX);
+        PROP_ASSERT(ApplyClearToRectangle(&onlyOpacity, 50, op1, fl1));
+        PROP_ASSERT(onlyOpacity.setOpacityCalls == 1);
+        PROP_ASSERT(onlyOpacity.setFillCalls == 0);
+
+        FakeTreeService onlyFill;
+        onlyFill.omitOpacity = true;
+        std::atomic<unsigned int> op2(UINT_MAX);
+        std::atomic<unsigned int> fl2(UINT_MAX);
+        PROP_ASSERT(ApplyClearToRectangle(&onlyFill, 51, op2, fl2));
+        PROP_ASSERT(onlyFill.setFillCalls == 1);
+        PROP_ASSERT(onlyFill.setOpacityCalls == 0);
+
+        FakeTreeService neither;
+        neither.omitFill = true;
+        neither.omitOpacity = true;
+        std::atomic<unsigned int> op3(UINT_MAX);
+        std::atomic<unsigned int> fl3(UINT_MAX);
+        PROP_ASSERT(!ApplyClearToRectangle(&neither, 52, op3, fl3));
+    }
+
     // Null & failure safety
     FakeTreeService failSvc;
     failSvc.failGetChain = true;
@@ -244,6 +330,23 @@ static void TestApplyClearFuzz()
     PROP_ASSERT(!ApplyClearToRectangle<FakeTreeService>(nullptr, 1, opIdx, flIdx));
     PROP_ASSERT(!ApplyClearToRectangle(&failSvc, 0, opIdx, flIdx));
     PROP_ASSERT(!ApplyClearToRectangle(&failSvc, 1, opIdx, flIdx));
+
+    // FreePropertyChain null & partial-null cleanup (validated under ASan)
+    FreePropertyChain(nullptr, 0, nullptr, 0);
+    {
+        auto* srcs = static_cast<PropertyChainSource*>(CoTaskMemAlloc(sizeof(PropertyChainSource) * 2));
+        auto* vals = static_cast<PropertyChainValue*>(CoTaskMemAlloc(sizeof(PropertyChainValue) * 2));
+        PROP_ASSERT(srcs != nullptr && vals != nullptr);
+        std::memset(srcs, 0, sizeof(PropertyChainSource) * 2);
+        std::memset(vals, 0, sizeof(PropertyChainValue) * 2);
+        srcs[0].Name = SysAllocString(L"Style");
+        srcs[1].TargetType = SysAllocString(L"Rectangle");
+        vals[0].PropertyName = SysAllocString(L"Fill");
+        vals[0].DeclaringType = SysAllocString(L"Shape");
+        vals[1].Value = SysAllocString(L"0");
+        vals[1].ItemType = SysAllocString(L"Double");
+        FreePropertyChain(srcs, 2, vals, 2);
+    }
 }
 
 static void TestComNullAndLifetimeInvariants()
@@ -349,14 +452,257 @@ static void TestInjectCoreProperties()
     PROP_ASSERT(rotated.size() <= 2048);
     PROP_ASSERT(rotated.find("line-0399-") != std::string::npos);
     PROP_ASSERT(rotated.find("line-0000-") == std::string::npos);
+
+    // Architecture compatibility guard (x64 vs ARM64/WOW64)
+    PROP_ASSERT(IsCompatibleTargetArchitecture(kMachineUnknown, kMachineAmd64, kMachineUnknown, kMachineAmd64));
+    PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineAmd64, kMachineArm64, kMachineUnknown, kMachineArm64));
+    PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineI386, kMachineAmd64, kMachineUnknown, kMachineAmd64));
+    PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineUnknown, kMachineArm64, kMachineUnknown, kMachineArm64));
+}
+
+struct MockVisualTreeService3 final : public IVisualTreeService3 {
+    std::atomic<long> m_refCount{1};
+    std::atomic<int> adviseCount{0};
+    std::atomic<int> unadviseCount{0};
+    std::atomic<int> getChainCount{0};
+    HANDLE onAdviseEntered = nullptr;
+    HANDLE allowAdviseReturn = nullptr;
+    HANDLE onUnadviseDone = nullptr;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown ||
+            riid == __uuidof(IVisualTreeService) ||
+            riid == __uuidof(IVisualTreeService2) ||
+            riid == __uuidof(IVisualTreeService3)) {
+            *ppv = static_cast<IVisualTreeService3*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        return static_cast<ULONG>(m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1);
+    }
+
+    HRESULT STDMETHODCALLTYPE AdviseVisualTreeChange(IVisualTreeServiceCallback*) override
+    {
+        adviseCount.fetch_add(1, std::memory_order_acq_rel);
+        if (onAdviseEntered) {
+            SetEvent(onAdviseEntered);
+        }
+        if (allowAdviseReturn) {
+            WaitForSingleObject(allowAdviseReturn, 5000);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE UnadviseVisualTreeChange(IVisualTreeServiceCallback*) override
+    {
+        unadviseCount.fetch_add(1, std::memory_order_acq_rel);
+        if (onUnadviseDone) {
+            SetEvent(onUnadviseDone);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetEnums(unsigned int*, EnumType**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateInstance(BSTR, BSTR, InstanceHandle*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPropertyValuesChain(
+        InstanceHandle, unsigned int*, PropertyChainSource**, unsigned int*, PropertyChainValue**) override
+    {
+        getChainCount.fetch_add(1, std::memory_order_acq_rel);
+        return E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE SetProperty(InstanceHandle, InstanceHandle, unsigned int) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ClearProperty(InstanceHandle, unsigned int) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCollectionCount(InstanceHandle, unsigned int*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCollectionElements(
+        InstanceHandle, unsigned int, unsigned int*, CollectionElementValue**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE AddChild(InstanceHandle, InstanceHandle, unsigned int) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE RemoveChild(InstanceHandle, unsigned int) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ClearChildren(InstanceHandle) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPropertyIndex(InstanceHandle, LPCWSTR, unsigned int*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetProperty(InstanceHandle, unsigned int, InstanceHandle*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ReplaceResource(InstanceHandle, InstanceHandle, InstanceHandle) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE RenderTargetBitmap(
+        InstanceHandle, RenderTargetBitmapOptions, unsigned int, unsigned int, IBitmapData**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ResolveResource(
+        InstanceHandle, LPCWSTR, ResourceType, unsigned int) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDictionaryItem(
+        InstanceHandle, LPCWSTR, BOOL, InstanceHandle*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE AddDictionaryItem(
+        InstanceHandle, InstanceHandle, InstanceHandle) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE RemoveDictionaryItem(InstanceHandle, InstanceHandle) override { return E_NOTIMPL; }
+};
+
+static bool WaitForGlobalRefCount(long expected, DWORD timeoutMs = 5000)
+{
+    ULONGLONG start = GetTickCount64();
+    while (g_refCount.load(std::memory_order_acquire) != expected) {
+        if (GetTickCount64() - start >= timeoutMs) {
+            return false;
+        }
+        Sleep(1);
+    }
+    return true;
+}
+
+static void TestSiteLifecycleAndConcurrency()
+{
+    PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+
+    // 1. Nominal SetSite(&mock) -> SetSite(nullptr) -> Release
+    {
+        MockVisualTreeService3 mock;
+        mock.onAdviseEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        mock.onUnadviseDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        PROP_ASSERT(mock.onAdviseEntered != nullptr && mock.onUnadviseDone != nullptr);
+
+        auto* site = new TaskbarTAPSite();
+        PROP_ASSERT(site->SetSite(static_cast<IVisualTreeService3*>(&mock)) == S_OK);
+        PROP_ASSERT(WaitForSingleObject(mock.onAdviseEntered, 5000) == WAIT_OBJECT_0);
+        // site (+1) + watcher (+1) once AdviseVisualTreeThreadProc exits
+        PROP_ASSERT(WaitForGlobalRefCount(2, 5000));
+        PROP_ASSERT(mock.adviseCount.load(std::memory_order_acquire) == 1);
+
+        PROP_ASSERT(site->SetSite(nullptr) == S_OK);
+        PROP_ASSERT(WaitForSingleObject(mock.onUnadviseDone, 5000) == WAIT_OBJECT_0);
+        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 1);
+
+        site->Release();
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(DllCanUnloadNow() == S_OK);
+        PROP_ASSERT(mock.m_refCount.load(std::memory_order_acquire) == 1);
+
+        CloseHandle(mock.onAdviseEntered);
+        CloseHandle(mock.onUnadviseDone);
+    }
+
+    // 2. Race: SetSite(nullptr) / Detach while AdviseVisualTreeChange is blocked
+    {
+        MockVisualTreeService3 mock;
+        mock.onAdviseEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        mock.allowAdviseReturn = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        mock.onUnadviseDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        PROP_ASSERT(mock.onAdviseEntered && mock.allowAdviseReturn && mock.onUnadviseDone);
+
+        auto* site = new TaskbarTAPSite();
+        PROP_ASSERT(site->SetSite(static_cast<IVisualTreeService3*>(&mock)) == S_OK);
+        PROP_ASSERT(WaitForSingleObject(mock.onAdviseEntered, 5000) == WAIT_OBJECT_0);
+
+        // Detach while AdviseVisualTreeChange has not returned yet
+        PROP_ASSERT(site->SetSite(nullptr) == S_OK);
+        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 0);
+
+        // Allow AdviseVisualTreeChange to return -> AdviseIfActive must immediately Unadvise
+        SetEvent(mock.allowAdviseReturn);
+        PROP_ASSERT(WaitForSingleObject(mock.onUnadviseDone, 5000) == WAIT_OBJECT_0);
+        // Only `site` remains alive until Release()
+        PROP_ASSERT(WaitForGlobalRefCount(1, 5000));
+        PROP_ASSERT(mock.adviseCount.load(std::memory_order_acquire) == 1);
+        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 1);
+
+        site->Release();
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(mock.m_refCount.load(std::memory_order_acquire) == 1);
+
+        CloseHandle(mock.onAdviseEntered);
+        CloseHandle(mock.allowAdviseReturn);
+        CloseHandle(mock.onUnadviseDone);
+    }
+
+    // 3. Direct Release() without SetSite(nullptr) still Unadvises cleanly
+    {
+        MockVisualTreeService3 mock;
+        mock.onAdviseEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        mock.onUnadviseDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        PROP_ASSERT(mock.onAdviseEntered && mock.onUnadviseDone);
+
+        auto* site = new TaskbarTAPSite();
+        PROP_ASSERT(site->SetSite(static_cast<IVisualTreeService3*>(&mock)) == S_OK);
+        PROP_ASSERT(WaitForSingleObject(mock.onAdviseEntered, 5000) == WAIT_OBJECT_0);
+        PROP_ASSERT(WaitForGlobalRefCount(2, 5000));
+
+        site->Release();
+        PROP_ASSERT(WaitForSingleObject(mock.onUnadviseDone, 5000) == WAIT_OBJECT_0);
+        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 1);
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(mock.m_refCount.load(std::memory_order_acquire) == 1);
+
+        CloseHandle(mock.onAdviseEntered);
+        CloseHandle(mock.onUnadviseDone);
+    }
+
+    // 4. Detach before AdviseIfActive + OnVisualTreeChange after Detach
+    {
+        MockVisualTreeService3 mock;
+        auto* watcher = new VisualTreeWatcher(static_cast<IVisualTreeService3*>(&mock));
+        watcher->Detach();
+        watcher->AdviseIfActive(static_cast<IVisualTreeService3*>(&mock));
+        PROP_ASSERT(mock.adviseCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 0);
+
+        VisualElement el{};
+        el.Name = const_cast<BSTR>(L"BackgroundFill");
+        el.Type = const_cast<BSTR>(L"Windows.UI.Xaml.Shapes.Rectangle");
+        el.Handle = 123;
+        PROP_ASSERT(watcher->OnVisualTreeChange(ParentChildRelation{}, el, Add) == S_OK);
+        PROP_ASSERT(mock.getChainCount.load(std::memory_order_acquire) == 0);
+
+        watcher->Release();
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(mock.m_refCount.load(std::memory_order_acquire) == 1);
+    }
+
+    // 5. LockServer underflow guard
+    {
+        IClassFactory* factory = nullptr;
+        PROP_ASSERT(DllGetClassObject(CLSID_TaskbarTAPSite, IID_IClassFactory, reinterpret_cast<void**>(&factory)) == S_OK);
+        long baseline = g_refCount.load(std::memory_order_acquire);
+        PROP_ASSERT(baseline == 1);
+
+        PROP_ASSERT(factory->LockServer(FALSE) == S_OK);
+        PROP_ASSERT(factory->LockServer(FALSE) == S_OK);
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == baseline);
+
+        PROP_ASSERT(factory->LockServer(TRUE) == S_OK);
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == baseline + 1);
+        PROP_ASSERT(factory->LockServer(FALSE) == S_OK);
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == baseline);
+        PROP_ASSERT(factory->LockServer(FALSE) == S_OK);
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == baseline);
+
+        factory->Release();
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(DllCanUnloadNow() == S_OK);
+    }
+
+    // 6. ShouldContinueIxdeRetries bounds
+    PROP_ASSERT(ShouldContinueIxdeRetries(0, 0, 0));
+    PROP_ASSERT(ShouldContinueIxdeRetries(59, 1, 89999ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(60, 0, 1000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(2, 2, 1000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(1, 0, 90000ULL));
 }
 
 int main()
 {
     TestZeroAllocHotPath();
+    TestFormatPrefixUIntW();
     TestApplyClearFuzz();
     TestComNullAndLifetimeInvariants();
     TestInjectCoreProperties();
+    TestSiteLifecycleAndConcurrency();
     std::printf("ALL C++ PROPERTY TESTS PASSED\n");
     return 0;
 }

@@ -35,11 +35,21 @@ public:
         VisualElementState elementState,
         LPCWSTR context) override;
 
+    void AdviseIfActive(IVisualTreeService3* pService);
+    void Detach();
+
 private:
+    enum WatcherState : int {
+        StateIdle = 0,
+        StateAdvised = 1,
+        StateDetached = 2
+    };
+
     std::atomic<long> m_refCount;
     IVisualTreeService3* m_pService;
     std::atomic<unsigned int> m_opacityPropIndex;
     std::atomic<unsigned int> m_fillPropIndex;
+    std::atomic<int> m_state;
 };
 
 class TaskbarTAPSite : public IObjectWithSite {

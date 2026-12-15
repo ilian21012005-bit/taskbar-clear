@@ -14,22 +14,71 @@
 
 inline bool IsTargetTaskbarRect(const wchar_t* name, const wchar_t* type)
 {
-    if (!name || !type) {
+    if (!name || !type || name[0] != L'B') {
         return false;
     }
-    if (wcscmp(name, L"BackgroundFill") != 0 &&
-        wcscmp(name, L"BackgroundStroke") != 0) {
+    if (wcsncmp(name, L"Background", 10) != 0) {
+        return false;
+    }
+    const wchar_t* suffix = name + 10;
+    if (wcscmp(suffix, L"Fill") != 0 &&
+        wcscmp(suffix, L"Stroke") != 0) {
         return false;
     }
     return wcsstr(type, L"Rectangle") != nullptr;
 }
 
+inline bool FormatPrefixUIntW(wchar_t* dst, size_t cap, const wchar_t* prefix, unsigned long value)
+{
+    if (!dst || cap == 0) {
+        return false;
+    }
+    if (!prefix) {
+        dst[0] = L'\0';
+        return false;
+    }
+
+    size_t idx = 0;
+    while (prefix[idx] != L'\0') {
+        if (idx + 1 >= cap) {
+            dst[0] = L'\0';
+            return false;
+        }
+        dst[idx] = prefix[idx];
+        ++idx;
+    }
+
+    wchar_t digits[32];
+    size_t digitCount = 0;
+    do {
+        digits[digitCount++] = static_cast<wchar_t>(L'0' + (value % 10UL));
+        value /= 10UL;
+    } while (value != 0UL && digitCount < (sizeof(digits) / sizeof(digits[0])));
+
+    if (idx + digitCount >= cap) {
+        dst[0] = L'\0';
+        return false;
+    }
+
+    while (digitCount > 0) {
+        dst[idx++] = digits[--digitCount];
+    }
+    dst[idx] = L'\0';
+    return true;
+}
+
 inline void FreePropertyChain(
-    PropertyChainSource* pSources,
+    _In_reads_opt_(srcCount) PropertyChainSource* pSources,
     unsigned int srcCount,
-    PropertyChainValue* pValues,
+    _In_reads_opt_(propCount) PropertyChainValue* pValues,
     unsigned int propCount)
 {
+    // IVisualTreeService::GetPropertyValuesChain (xamlOM.h) initializes all returned
+    // [out, size_is] elements; EspXEngine reports false-positive C6001 on p >= 1.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 6001)
+#endif
     if (pValues) {
         for (unsigned int p = 0; p < propCount; ++p) {
             if (pValues[p].PropertyName) SysFreeString(pValues[p].PropertyName);
@@ -48,6 +97,9 @@ inline void FreePropertyChain(
         }
         CoTaskMemFree(pSources);
     }
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 }
 
 template <typename TreeService>
@@ -69,7 +121,6 @@ inline bool ApplyClearToRectangle(
 
         HRESULT hr = service->GetPropertyValuesChain(handle, &srcCount, &pSources, &propCount, &pValues);
         if (FAILED(hr)) {
-            FreePropertyChain(pSources, srcCount, pValues, propCount);
             return;
         }
 
@@ -119,7 +170,7 @@ inline bool ApplyClearToRectangle(
         return SUCCEEDED(hr);
     };
 
-    auto applyOnce = [&]() -> bool {
+    auto applyExact = [&]() -> bool {
         unsigned int opIdx = opacityPropIdx.load(std::memory_order_relaxed);
         unsigned int flIdx = fillPropIdx.load(std::memory_order_relaxed);
         if (opIdx == UINT_MAX || flIdx == UINT_MAX) {
@@ -130,17 +181,39 @@ inline bool ApplyClearToRectangle(
         return okOpacity && okFill;
     };
 
-    if (opacityPropIdx.load(std::memory_order_relaxed) == UINT_MAX ||
-        fillPropIdx.load(std::memory_order_relaxed) == UINT_MAX) {
-        resolveIndices();
-    }
+    auto applyAvailable = [&]() -> bool {
+        unsigned int opIdx = opacityPropIdx.load(std::memory_order_relaxed);
+        unsigned int flIdx = fillPropIdx.load(std::memory_order_relaxed);
+        if (opIdx == UINT_MAX && flIdx == UINT_MAX) {
+            return false;
+        }
+        bool okOpacity = (opIdx == UINT_MAX) ? true : setStringProp(opIdx, L"Double", L"0");
+        bool okFill = (flIdx == UINT_MAX) ? true : setStringProp(flIdx, L"Windows.UI.Xaml.Media.SolidColorBrush", L"Transparent");
+        return okOpacity && okFill;
+    };
 
-    if (applyOnce()) {
-        return true;
+    if (opacityPropIdx.load(std::memory_order_relaxed) != UINT_MAX &&
+        fillPropIdx.load(std::memory_order_relaxed) != UINT_MAX) {
+        if (applyExact()) {
+            return true;
+        }
     }
 
     opacityPropIdx.store(UINT_MAX, std::memory_order_relaxed);
     fillPropIdx.store(UINT_MAX, std::memory_order_relaxed);
     resolveIndices();
-    return applyOnce();
+    return applyAvailable();
+}
+
+inline bool ShouldContinueIxdeRetries(
+    unsigned int completedAttempts,
+    unsigned int consecutiveTimeouts,
+    ULONGLONG elapsedMs,
+    unsigned int maxAttempts = 60,
+    unsigned int maxConsecutiveTimeouts = 2,
+    ULONGLONG maxTotalMs = 90000ULL)
+{
+    return completedAttempts < maxAttempts &&
+           consecutiveTimeouts < maxConsecutiveTimeouts &&
+           elapsedMs < maxTotalMs;
 }

@@ -6,16 +6,20 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Build release binaries
         shell: pwsh
@@ -32,9 +36,14 @@ jobs:
         run: powershell -NoProfile -File .\tests\ps\PropertyTests.ps1 -RequireNativeBuild
 
       - name: Pack zip
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+            throw "Invalid release tag: $tag"
+          }
           $zip = "taskbar-clear-$tag-win-x64.zip"
           Compress-Archive -Path @(
             'bin\inject-once.exe',
@@ -46,8 +55,10 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: pwsh
         run: |
-          gh release create "${{ github.ref_name }}" "${{ env.ZIP }}" `
-            --title "TaskbarClear ${{ github.ref_name }}" `
+          $tag = $env:RELEASE_TAG
+          gh release create "$tag" "${{ env.ZIP }}" `
+            --title "TaskbarClear $tag" `
             --generate-notes

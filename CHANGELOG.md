@@ -4,6 +4,28 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-15
+
+### Added
+
+- Garde d'architecture x64 vs ARM64/WOW64 (`IsWow64Process2` dans `inject-once.exe` et verification `PROCESSOR_ARCHITEW6432`/`AMD64` dans `setup.ps1`)
+- Option `-OnlyIfChanged` sur `visual-clean` (activee sur la tache `VisualClean-Once` au logon pour eviter les ecritures registre et la compilation `Add-Type`/`csc.exe` quand rien n'a change)
+- Configuration de build unique `native/build-config.ps1` partagee entre `native/build.ps1`, `.github/workflows/build.yml` et `tests/ps/PropertyTests.ps1`
+- Passes automatisees MSVC `/analyze:only /W4 /WX`, AddressSanitizer (`/fsanitize=address`), `actionlint` et verification `dumpbin /headers` des mitigations PE
+
+### Changed
+
+- Binaires autonomes sans dependance `VCRUNTIME140*` / `MSVCP140` (`/MT` + `ucrt.lib` + `/GL /LTCG /OPT:REF /OPT:ICF`), suppression de `stdio` et `/EHsc` sur `TaskbarClear.dll`, hot-path `IsTargetTaskbarRect` O(1) et `GetFileAttributesExW` dans `inject-once.exe`
+- Hardening PE complet (`/GS /guard:cf /GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /CETCOMPAT /Brepro /DEBUG:NONE`), exclusion Defender ciblee sur `bin\inject-once.exe` et `bin\TaskbarClear.dll`, epinglage par SHA des GitHub Actions (`persist-credentials: false`, `RELEASE_TAG` via `env:`), validation SemVer des tags de release
+- Remplacement atomique de `bin\TaskbarClear.dll` verrouille via `native/obj/` et generation `.lib`/`.exp` hors de `bin/` ; binaires `bin\` et `CHECKSUMS.sha256` mis a jour
+
+### Fixed
+
+- Cycle de vie COM et concurrence dans `TaskbarClear.dll` : `CoInitializeEx`/`CoUninitialize` dans `AdviseVisualTreeThreadProc` et `IxdeWorkerProc`, `UnadviseVisualTreeChange` via machine d'etats atomique (`StateIdle`/`StateAdvised`/`StateDetached`), garde `HMODULE` dans `IxdeAttemptCtx`, fermeture RAII de `g_tapReadyEvent`, budget borne de retry IXDE (`15 s`, max `2` timeouts / `90 s`), protection `LockServer` contre l'underflow, verrou `SRWLOCK` sur `DebugLog`
+- `inject-once.exe` : sous-systeme Windows GUI sans flash console (`AttachConsole` en interactif), verification du retour de `GetExitCodeThread`, rotation de log protegee par mutex nomme `Local\TaskbarClear_LogMutex`
+- `ApplyClearToRectangle` : degradation gracieuse si `Opacity` ou `Fill` venait a manquer sur un futur build Windows 11
+- Scripts PowerShell : appel direct `& schtasks.exe` sans `cmd /c` dans `scripts/lib.ps1`, propagation de code retour `-PassThru` dans `add-defender-exclusion.ps1`, correction build 21H2 (`22000`) dans `docs/COMPATIBILITY.md`
+
 ## [1.3.0] - 2026-12-13
 
 ### Added

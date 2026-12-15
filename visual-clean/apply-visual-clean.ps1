@@ -4,7 +4,8 @@
 param(
     [switch]$RestartExplorer,
     [switch]$SkipBackup,
-    [switch]$ForceBackup
+    [switch]$ForceBackup,
+    [switch]$OnlyIfChanged
 )
 
 Set-StrictMode -Version Latest
@@ -16,7 +17,7 @@ $root = Split-Path -Parent $here
 . (Join-Path $here 'visual-clean-core.ps1')
 
 $backupPath = Join-Path (Join-Path $env:LOCALAPPDATA 'transparent-taskbar') 'visual-clean-backup.json'
-$res = Invoke-VisualCleanApply -BackupPath $backupPath -SkipBackup:$SkipBackup -ForceBackup:$ForceBackup
+$res = Invoke-VisualCleanApply -BackupPath $backupPath -SkipBackup:$SkipBackup -ForceBackup:$ForceBackup -OnlyIfChanged:$OnlyIfChanged
 
 if ($res.BackupWritten) {
     Write-Host "Sauvegarde : $backupPath"

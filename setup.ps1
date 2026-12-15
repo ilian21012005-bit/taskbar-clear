@@ -23,6 +23,10 @@ function Test-Windows11 {
     if ($build -lt 22621) {
         throw "Windows 11 build 22621+ requis (detecte: $build)."
     }
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    if (-not [Environment]::Is64BitOperatingSystem -or $arch -ne 'AMD64') {
+        throw "Architecture Windows 11 x64 (AMD64) requise (detecte: $arch). ARM64 et x86 ne sont pas supportes."
+    }
 }
 
 function Test-Binaries {

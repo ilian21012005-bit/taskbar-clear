@@ -10,7 +10,7 @@ TaskbarClear modifie **uniquement** le processus `explorer.exe` local pour rendr
 |-----------|--------|--------|
 | `inject-once.exe` | `CreateRemoteThread` + `LoadLibraryW` dans Explorer | Technique d'injection DLL — similaire a certains malwares (faux positifs AV) |
 | `TaskbarClear.dll` | TAP XAML Diagnostics dans Explorer | API non documentee Microsoft ; peut cesser de fonctionner apres une MAJ Windows |
-| `add-defender-exclusion.ps1` | Exclusion Defender sur `bin\` | Reduit la surveillance AV sur ce dossier — **a n'utiliser que si vous faites confiance a ce depot** |
+| `add-defender-exclusion.ps1` | Exclusion Defender ciblee (`bin\inject-once.exe`, `bin\TaskbarClear.dll`) | Reduit la surveillance AV sur ces deux binaires — **a n'utiliser que si vous faites confiance a ce depot** |
 | `visual-clean/` | Tweaks registre HKCU | Reversible via `restore-visual-clean.ps1` |
 
 ## Mesures de securite implementees

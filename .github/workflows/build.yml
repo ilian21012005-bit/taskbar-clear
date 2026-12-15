@@ -14,10 +14,12 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Setup MSVC
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Lint PowerShell scripts
         shell: pwsh
@@ -43,17 +45,16 @@ jobs:
       - name: Compile native sources (CI)
         shell: pwsh
         run: |
+          . (Join-Path $env:GITHUB_WORKSPACE 'native\build-config.ps1')
           $obj = Join-Path $env:GITHUB_WORKSPACE 'native\obj\ci'
           New-Item -ItemType Directory -Force -Path $obj | Out-Null
           $src = Join-Path $env:GITHUB_WORKSPACE 'native\TaskbarClear'
           $inj = Join-Path $env:GITHUB_WORKSPACE 'native\inject-once'
-          cl.exe /nologo /EHsc /O2 /MD /W4 /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE `
-            /I"$inj" "$inj\inject-once.cpp" /Fe:"$obj\inject-once.ci.exe" /Fo:"$obj\inject-once.obj" `
-            /link /MACHINE:X64 user32.lib psapi.lib
+          $clExe = Format-InjectOnceClCommand -InjDir $inj -OutExe "$obj\inject-once.ci.exe" -ObjFile "$obj\inject-once.obj"
+          cmd /c $clExe
           if ($LASTEXITCODE -ne 0) { throw "inject-once compilation failed ($LASTEXITCODE)" }
-          cl.exe /nologo /LD /EHsc /O2 /MD /W4 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL `
-            /I"$src" "$src\TaskbarClear.cpp" /Fe:"$obj\TaskbarClear.ci.dll" /Fo:"$obj\TaskbarClear.obj" `
-            /link /DEF:"$src\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
+          $clDll = Format-TaskbarClearClCommand -SrcDir $src -OutDll "$obj\TaskbarClear.ci.dll" -ObjFile "$obj\TaskbarClear.obj"
+          cmd /c $clDll
           if ($LASTEXITCODE -ne 0) { throw "TaskbarClear compilation failed ($LASTEXITCODE)" }
 
       - name: Run property tests (PowerShell + C++ + dumpbin)
@@ -75,7 +76,7 @@ jobs:
           $lines | Set-Content -LiteralPath (Join-Path $dist 'CHECKSUMS.sha256') -Encoding ASCII
 
       - name: Upload CI binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: taskbar-clear-ci-win-x64
           path: |

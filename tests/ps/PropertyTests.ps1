@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $root 'scripts\lib.ps1')
 . (Join-Path $root 'visual-clean\visual-clean-core.ps1')
+. (Join-Path $root 'native\build-config.ps1')
 
 $mustCompile = $RequireNativeBuild -or ($env:GITHUB_ACTIONS -eq 'true')
 $rng = New-Object System.Random 20261213
@@ -64,6 +65,8 @@ for ($i = 0; $i -lt 200; $i++) {
     Assert-True ($doc.Task.Actions.Exec.Command -eq $cmd) 'Command mismatch'
     Assert-True ($doc.Task.Actions.Exec.Arguments -eq $args) 'Arguments mismatch'
     Assert-True ($doc.Task.Actions.Exec.WorkingDirectory -eq $dir) 'WorkingDirectory mismatch'
+    Assert-True ($doc.Task.Settings.DisallowStartIfOnBatteries -eq 'false') 'DisallowStartIfOnBatteries must be false'
+    Assert-True ($doc.Task.Settings.StopIfGoingOnBatteries -eq 'false') 'StopIfGoingOnBatteries must be false'
 }
 
 Write-Host '=== Property 4: Test-ScheduledTaskResultOk (200 cases) ==='
@@ -162,9 +165,22 @@ try {
         Assert-True ($backupSnapshot -eq $backupAfter) 'Backup modified by second apply'
         Assert-True ($refreshHistory[0] -eq $false -and $refreshHistory[1] -eq $false) 'Apply must pass EnableEffects=false'
 
+        # OnlyIfChanged when already applied: 0 writes, 0 Refresh calls
+        $r3 = Invoke-VisualCleanApply -BackupPath $backupFile -SkipBackup -OnlyIfChanged -RegOps $ops
+        Assert-True ($r3.ChangedCount -eq 0) "OnlyIfChanged should skip all writes when unchanged (got $($r3.ChangedCount))"
+        Assert-True (-not $r3.Refreshed) 'OnlyIfChanged should not refresh when unchanged'
+        Assert-True ($refreshHistory.Count -eq 2) 'OnlyIfChanged must not call Refresh when unchanged'
+
+        # Drift on a single key -> OnlyIfChanged updates only that key and refreshes
+        $store['HKCU:\Control Panel\Desktop|MenuShowDelay'] = '400'
+        $r4 = Invoke-VisualCleanApply -BackupPath $backupFile -SkipBackup -OnlyIfChanged -RegOps $ops
+        Assert-True ($r4.ChangedCount -eq 1) "OnlyIfChanged should update exactly 1 drifted key (got $($r4.ChangedCount))"
+        Assert-True ($r4.Refreshed) 'OnlyIfChanged must refresh when a key changed'
+        Assert-True ($refreshHistory.Count -eq 3 -and $refreshHistory[2] -eq $false) 'Refresh must be called with EnableEffects=false on drift'
+
         # Restore must produce exact initial state
         $null = Invoke-VisualCleanRestore -BackupPath $backupFile -RegOps $ops
-        Assert-True ($refreshHistory[2] -eq $true) 'Restore must pass EnableEffects=true'
+        Assert-True ($refreshHistory[3] -eq $true) 'Restore must pass EnableEffects=true'
         Assert-True ($store.Count -eq $initial.Count) "Key count mismatch after restore: $($store.Count) vs $($initial.Count)"
         foreach ($k in $initial.Keys) {
             Assert-True ($store.ContainsKey($k)) "Missing restored key: $k"
@@ -216,17 +232,22 @@ finally {
     }
 }
 
-Write-Host '=== Property 8: cl.exe flag ordering (/Fe and /Fo before /link) ==='
+Write-Host '=== Property 8: cl.exe flag ordering (/Fe and /Fo before /link) & GUI subsystem ==='
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'native\build.cmd'))) 'build.cmd should be removed'
 foreach ($scriptPath in @((Join-Path $root 'native\build.ps1'), (Join-Path $root '.github\workflows\build.yml'))) {
     $text = Get-Content -LiteralPath $scriptPath -Raw
-    foreach ($line in ($text -split "`r?`n")) {
-        if ($line -match '/link\b' -and $line -match '/Fe:') {
-            Assert-True ($line.IndexOf('/Fe:') -lt $line.IndexOf('/link')) "/Fe: after /link in $scriptPath"
-            Assert-True ($line.IndexOf('/Fo:') -lt $line.IndexOf('/link')) "/Fo: after /link in $scriptPath"
-        }
+    Assert-True ($text -match 'build-config\.ps1') "build-config.ps1 must be sourced in $scriptPath"
+}
+$sampleDllCmd = Format-TaskbarClearClCommand -SrcDir 'C:\src' -OutDll 'C:\out\TaskbarClear.dll' -ObjFile 'C:\obj\TaskbarClear.obj'
+$sampleExeCmd = Format-InjectOnceClCommand -InjDir 'C:\inj' -OutExe 'C:\out\inject-once.exe' -ObjFile 'C:\obj\inject-once.obj'
+foreach ($cmdLine in @($sampleDllCmd, $sampleExeCmd)) {
+    Assert-True ($cmdLine.IndexOf('/Fe:') -lt $cmdLine.IndexOf('/link')) "/Fe: after /link in $cmdLine"
+    Assert-True ($cmdLine.IndexOf('/Fo:') -lt $cmdLine.IndexOf('/link')) "/Fo: after /link in $cmdLine"
+    foreach ($reqFlag in @('/MT', '/GUARD:CF', '/CETCOMPAT', '/Brepro', '/NODEFAULTLIB:libucrt.lib', '/DEFAULTLIB:ucrt.lib')) {
+        Assert-True ($cmdLine -match [regex]::Escape($reqFlag)) "Missing required flag $reqFlag in $cmdLine"
     }
 }
+Assert-True ($sampleExeCmd -match '/SUBSYSTEM:WINDOWS\s+/ENTRY:wmainCRTStartup') 'inject-once.exe must link with /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup'
 
 Write-Host '=== Property 9: Static C++ invariants ==='
 $defText = Get-Content -LiteralPath (Join-Path $root 'native\TaskbarClear\TaskbarClear.def') -Raw
@@ -234,9 +255,18 @@ Assert-True ($defText -notmatch 'SetTaskbar|GetTaskbarTAPVersion') 'Dead IPC exp
 $cppText = Get-Content -LiteralPath (Join-Path $root 'native\TaskbarClear\TaskbarClear.cpp') -Raw
 Assert-True ($cppText -notmatch 'WH_CALLWNDPROC|SetWindowsHookEx') 'Broken WH_CALLWNDPROC hook still present'
 Assert-True ($cppText -match 'E_POINTER' -and $cppText -match 'SRWLOCK') 'Missing COM safety checks'
+Assert-True ($cppText -match 'CoInitializeEx' -and $cppText -match 'UnadviseVisualTreeChange' -and $cppText -match 'CloseTapReadyEvent') 'Missing COM thread init, unadvise, or tap-ready cleanup'
 $injText = Get-Content -LiteralPath (Join-Path $root 'native\inject-once\inject-once.cpp') -Raw
 Assert-True ($injText -notmatch 'HMODULE modules\[512\]') 'Fixed stack modules[512] still present'
 Assert-True ($injText -match 'WAIT_OBJECT_0' -and $injText -match 'GetFinalPathNameByHandleW') 'Missing inject-once safety guards'
+Assert-True ($injText -match 'AttachConsole\(ATTACH_PARENT_PROCESS\)') 'inject-once.cpp must attach parent console in interactive mode'
+Assert-True ($injText -match 'IsWow64Process2' -and $injText -match 'IsCompatibleTargetArchitecture') 'inject-once.cpp must guard target architecture via IsWow64Process2'
+$setupText = Get-Content -LiteralPath (Join-Path $root 'setup.ps1') -Raw
+Assert-True ($setupText -match 'PROCESSOR_ARCHITEW6432' -and $setupText -match 'AMD64') 'setup.ps1 must verify x64 (AMD64) architecture'
+$binExeBytes = [IO.File]::ReadAllBytes((Join-Path $root 'bin\inject-once.exe'))
+$binPeOffset = [BitConverter]::ToInt32($binExeBytes, 0x3C)
+$binSubsystem = [BitConverter]::ToUInt16($binExeBytes, $binPeOffset + 24 + 68)
+Assert-True ($binSubsystem -eq 2) "bin\inject-once.exe must use WINDOWS_GUI subsystem (2), got $binSubsystem"
 foreach ($hdrRel in @('native\TaskbarClear\TaskbarClear.h', 'native\TaskbarClear\TaskbarClearCore.h')) {
     $hdrText = Get-Content -LiteralPath (Join-Path $root $hdrRel) -Raw
     Assert-True ($hdrText -match '(?m)^#ifndef WIN32_LEAN_AND_MEAN\r?\n#define WIN32_LEAN_AND_MEAN') "Unguarded WIN32_LEAN_AND_MEAN in $hdrRel"
@@ -247,6 +277,10 @@ $installTaskText = Get-Content -LiteralPath (Join-Path $root 'install-task.ps1')
 Assert-True (([regex]::Matches($installTaskText, 'Register-ScheduledTask[\s\S]*?-Force')).Count -ge 2) 'install-task.ps1 must pass -Force to Register-ScheduledTask'
 $libText = Get-Content -LiteralPath (Join-Path $root 'scripts\lib.ps1') -Raw
 Assert-True ($libText -match 'Impossible de supprimer la tache existante') 'Remove-ScheduledTaskSafe must report leftover elevated tasks instead of silently failing'
+Assert-True ($libText -notmatch 'cmd\s+/c\s+"schtasks') 'scripts\lib.ps1 must invoke schtasks.exe directly without cmd /c'
+$defExclText = Get-Content -LiteralPath (Join-Path $root 'add-defender-exclusion.ps1') -Raw
+Assert-True ($defExclText -match 'inject-once\.exe' -and $defExclText -match 'TaskbarClear\.dll' -and $defExclText -match '-PassThru') 'add-defender-exclusion.ps1 must target binary files only and use -PassThru'
+Assert-True ($defExclText -notmatch 'Add-MpPreference\s+-ExclusionPath\s+\$binPath') 'add-defender-exclusion.ps1 must not exclude the entire bin directory'
 
 Write-Host '=== Property 10: Native MSVC /W4 build + C++ property tests + dumpbin ==='
 $vcvarsCandidates = @(
@@ -261,8 +295,8 @@ if ($inDevShell) {
     $hasSdk = $true
 }
 elseif ($vcvars) {
-    $sdkProbe = cmd /c "call `"$vcvars`" >nul 2>&1 && echo %WindowsSdkDir%"
-    if ($sdkProbe -and $sdkProbe.Trim() -ne '' -and $sdkProbe.Trim() -ne '%WindowsSdkDir%' -and (Test-Path -LiteralPath (Join-Path $sdkProbe.Trim() 'Include'))) {
+    $sdkProbe = cmd /v:on /c "call `"$vcvars`" >nul 2>&1 && echo !WindowsSdkDir!"
+    if ($sdkProbe -and $sdkProbe.Trim() -ne '' -and $sdkProbe.Trim() -ne '!WindowsSdkDir!' -and (Test-Path -LiteralPath (Join-Path $sdkProbe.Trim() 'Include'))) {
         $hasSdk = $true
     }
 }
@@ -280,21 +314,39 @@ else {
     $injDir = Join-Path $root 'native\inject-once'
     $propCpp = Join-Path $root 'tests\cpp\property_tests.cpp'
     $vcvarsLine = if ($vcvars) { "call `"$vcvars`"`r`nif errorlevel 1 exit /b 1" } else { 'rem dev shell' }
+    $clDllTest = Format-TaskbarClearClCommand -SrcDir $srcDir -OutDll "$testOut\TaskbarClear.test.dll" -ObjFile "$testOut\TaskbarClear.obj" -WarningsAsErrors
+    $clExeTest = Format-InjectOnceClCommand -InjDir $injDir -OutExe "$testOut\inject-once.test.exe" -ObjFile "$testOut\inject-once.obj" -WarningsAsErrors
     $cmdPath = Join-Path $testOut 'run-native-tests.cmd'
 @"
 @echo off
 $vcvarsLine
-cl.exe /nologo /LD /EHsc /O2 /MD /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /I"$srcDir" "$srcDir\TaskbarClear.cpp" /Fe:"$testOut\TaskbarClear.test.dll" /Fo:"$testOut\TaskbarClear.obj" /link /DEF:"$srcDir\TaskbarClear.def" /DLL /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
+$clDllTest
 if errorlevel 1 exit /b 1
-cl.exe /nologo /EHsc /O2 /MD /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /I"$injDir" "$injDir\inject-once.cpp" /Fe:"$testOut\inject-once.test.exe" /Fo:"$testOut\inject-once.obj" /link /MACHINE:X64 user32.lib psapi.lib
+$clExeTest
 if errorlevel 1 exit /b 1
+pushd "$testOut"
+cl.exe /nologo /analyze:only /W4 /WX /EHs-c- /D_HAS_EXCEPTIONS=0 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /DNDEBUG /D_WINDOWS /D_USRDLL /I"$srcDir" "$srcDir\TaskbarClear.cpp"
+if errorlevel 1 (popd & exit /b 1)
+cl.exe /nologo /analyze:only /W4 /WX /EHsc /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /I"$injDir" "$injDir\inject-once.cpp"
+if errorlevel 1 (popd & exit /b 1)
+popd
 cl.exe /nologo /EHsc /O2 /MD /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /DWIN32 /DNDEBUG /I"$srcDir" /I"$injDir" "$propCpp" /Fe:"$testOut\property_tests.exe" /Fo:"$testOut\property_tests.obj" /link /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
 if errorlevel 1 exit /b 1
 "$testOut\property_tests.exe"
 if errorlevel 1 exit /b 1
+cl.exe /nologo /EHsc /Zi /Od /MD /fsanitize=address /W4 /WX /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE /DWIN32 /DNDEBUG /I"$srcDir" /I"$injDir" "$propCpp" /Fd:"$testOut\property_tests_asan.pdb" /Fe:"$testOut\property_tests_asan.exe" /Fo:"$testOut\property_tests_asan.obj" /link /MACHINE:X64 ole32.lib oleaut32.lib uuid.lib user32.lib
+if errorlevel 1 exit /b 1
+"$testOut\property_tests_asan.exe"
+if errorlevel 1 exit /b 1
 dumpbin /nologo /imports "$testOut\TaskbarClear.test.dll" > "$testOut\imports.txt"
 if errorlevel 1 exit /b 1
+dumpbin /nologo /imports "$testOut\inject-once.test.exe" > "$testOut\inject-imports.txt"
+if errorlevel 1 exit /b 1
 dumpbin /nologo /exports "$testOut\TaskbarClear.test.dll" > "$testOut\exports.txt"
+if errorlevel 1 exit /b 1
+dumpbin /nologo /headers "$testOut\TaskbarClear.test.dll" > "$testOut\dll-headers.txt"
+if errorlevel 1 exit /b 1
+dumpbin /nologo /headers "$testOut\inject-once.test.exe" > "$testOut\exe-headers.txt"
 if errorlevel 1 exit /b 1
 "@ | Set-Content -Path $cmdPath -Encoding ASCII
 
@@ -303,9 +355,28 @@ if errorlevel 1 exit /b 1
 
     $imports = Get-Content -LiteralPath (Join-Path $testOut 'imports.txt') -Raw
     Assert-True ($imports -notmatch '_wfsopen|SHGetFolderPathW|CreateFileW|WriteFile') 'Release DLL must have zero log/disk I/O imports'
+    Assert-True ($imports -notmatch 'VCRUNTIME140|MSVCP140|api-ms-win-crt-stdio') 'Release DLL must not import VCRUNTIME140, MSVCP140, or stdio CRT'
+    $injectImports = Get-Content -LiteralPath (Join-Path $testOut 'inject-imports.txt') -Raw
+    Assert-True ($injectImports -notmatch 'VCRUNTIME140|MSVCP140') 'inject-once.exe must not import VCRUNTIME140 or MSVCP140'
     $exports = Get-Content -LiteralPath (Join-Path $testOut 'exports.txt') -Raw
     Assert-True ($exports -match 'DllGetClassObject' -and $exports -match 'DllCanUnloadNow') 'Expected COM exports missing'
     Assert-True ($exports -notmatch 'SetTaskbar|GetTaskbarTAPVersion') 'Dead IPC exports present in DLL'
+    foreach ($hdrFile in @('dll-headers.txt', 'exe-headers.txt')) {
+        $hdrContent = Get-Content -LiteralPath (Join-Path $testOut $hdrFile) -Raw
+        Assert-True ($hdrContent -match 'High Entropy Virtual Addresses') "Missing HIGHENTROPYVA in $hdrFile"
+        Assert-True ($hdrContent -match 'Dynamic base') "Missing DYNAMICBASE in $hdrFile"
+        Assert-True ($hdrContent -match 'NX compatible') "Missing NXCOMPAT in $hdrFile"
+        Assert-True ($hdrContent -match 'Guard') "Missing GUARD:CF in $hdrFile"
+        Assert-True ($hdrContent -match 'CET') "Missing CETCOMPAT in $hdrFile"
+    }
+    foreach ($binFile in @('TaskbarClear.test.dll', 'inject-once.test.exe')) {
+        $binAscii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $testOut $binFile)))
+        Assert-True ($binAscii -notmatch '[A-Za-z]:\\Users\\') "Local user path leak detected in $binFile"
+    }
+    $testExeBytes = [IO.File]::ReadAllBytes((Join-Path $testOut 'inject-once.test.exe'))
+    $testPeOffset = [BitConverter]::ToInt32($testExeBytes, 0x3C)
+    $testSubsystem = [BitConverter]::ToUInt16($testExeBytes, $testPeOffset + 24 + 68)
+    Assert-True ($testSubsystem -eq 2) "inject-once.test.exe must use WINDOWS_GUI subsystem (2), got $testSubsystem"
 }
 
 Write-Host 'ALL POWERSHELL PROPERTY TESTS PASSED'

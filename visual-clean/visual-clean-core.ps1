@@ -122,11 +122,39 @@ function New-DefaultVisualRegOps {
     }
 }
 
+function Test-VisualValueEqual {
+    param(
+        $Current,
+        $Expected,
+        [ValidateSet('String', 'DWord', 'Binary')][string]$Type
+    )
+
+    if ($null -eq $Current) { return $false }
+    switch ($Type) {
+        'Binary' {
+            if ($Current -isnot [array] -or $Expected -isnot [array]) { return $false }
+            if ($Current.Length -ne $Expected.Length) { return $false }
+            try {
+                for ($i = 0; $i -lt $Current.Length; $i++) {
+                    if ([byte]$Current[$i] -ne [byte]$Expected[$i]) { return $false }
+                }
+                return $true
+            }
+            catch {
+                return $false
+            }
+        }
+        'DWord'  { return ([int]$Current -eq [int]$Expected) }
+        default  { return ([string]$Current -eq [string]$Expected) }
+    }
+}
+
 function Invoke-VisualCleanApply {
     param(
         [Parameter(Mandatory)][string]$BackupPath,
         [switch]$SkipBackup,
         [switch]$ForceBackup,
+        [switch]$OnlyIfChanged,
         [hashtable]$RegOps
     )
 
@@ -157,20 +185,39 @@ function Invoke-VisualCleanApply {
         $backupWritten = $true
     }
 
+    $changedCount = 0
     foreach ($spec in $specs) {
         if ($spec.OnlyIfMissingOrZero) {
             $cur = & $RegOps.Read $spec.Path $spec.Name
             if ($null -eq $cur -or [int]$cur -eq 0) {
                 & $RegOps.Write $spec.Path $spec.Name $spec.Value $spec.Type
+                $changedCount++
+            }
+        }
+        elseif ($OnlyIfChanged) {
+            $cur = & $RegOps.Read $spec.Path $spec.Name
+            if (-not (Test-VisualValueEqual -Current $cur -Expected $spec.Value -Type $spec.Type)) {
+                & $RegOps.Write $spec.Path $spec.Name $spec.Value $spec.Type
+                $changedCount++
             }
         }
         else {
             & $RegOps.Write $spec.Path $spec.Name $spec.Value $spec.Type
+            $changedCount++
         }
     }
 
-    & $RegOps.Refresh $false
-    return [PSCustomObject]@{ BackupWritten = $backupWritten; AppliedCount = $specs.Count }
+    $refreshed = $false
+    if (-not $OnlyIfChanged -or $changedCount -gt 0) {
+        & $RegOps.Refresh $false
+        $refreshed = $true
+    }
+    return [PSCustomObject]@{
+        BackupWritten = $backupWritten
+        AppliedCount  = $specs.Count
+        ChangedCount  = $changedCount
+        Refreshed     = $refreshed
+    }
 }
 
 function Invoke-VisualCleanRestore {

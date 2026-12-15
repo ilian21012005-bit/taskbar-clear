@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-# Ajoute une exclusion Defender pour bin\ (inject-once = faux positif Bearfoos.A!ml).
+# Ajoute une exclusion Defender ciblee sur bin\inject-once.exe et bin\TaskbarClear.dll.
 #MustRunAsAdmin
 [CmdletBinding()]
 param()
@@ -12,8 +12,8 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) {
     Write-Host 'Elevation admin requise pour l exclusion Defender...'
     $self = $MyInvocation.MyCommand.Path
-    Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$self`"" -Wait
-    exit $LASTEXITCODE
+    $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $self) -Wait -PassThru
+    exit $proc.ExitCode
 }
 
 $here = (Resolve-Path -LiteralPath (Split-Path -Parent $MyInvocation.MyCommand.Path)).Path
@@ -24,12 +24,27 @@ if (-not (Test-SubPath -ChildPath $binPath -ParentDir $here)) {
     throw "Chemin bin invalide : $binPath"
 }
 
-$pref = Get-MpPreference
-if ($pref.ExclusionPath -contains $binPath) {
-    Write-Host "Exclusion deja presente : $binPath"
-    exit 0
+$targets = @(
+    (Join-Path $binPath 'inject-once.exe'),
+    (Join-Path $binPath 'TaskbarClear.dll')
+)
+foreach ($target in $targets) {
+    if (-not (Test-SubPath -ChildPath $target -ParentDir $binPath)) {
+        throw "Chemin cible invalide : $target"
+    }
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+        throw "Fichier binaire introuvable : $target"
+    }
 }
 
-Add-MpPreference -ExclusionPath $binPath
-Write-Host "Exclusion Defender ajoutee : $binPath"
-Write-Host 'inject-once.exe ne sera plus mis en quarantaine au demarrage.'
+$pref = Get-MpPreference
+foreach ($target in $targets) {
+    if ($pref.ExclusionPath -contains $target) {
+        Write-Host "Exclusion deja presente : $target"
+    }
+    else {
+        Add-MpPreference -ExclusionPath $target
+        Write-Host "Exclusion Defender ajoutee : $target"
+    }
+}
+Write-Host 'Les binaires TaskbarClear ne seront plus mis en quarantaine au demarrage.'

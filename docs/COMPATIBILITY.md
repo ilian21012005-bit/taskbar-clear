@@ -5,11 +5,12 @@
 | 22621+ | Windows 11 22H2+ | Oui | TAP XAML requis |
 | 26100 | 24H2 | Oui | Teste communautaire |
 | 26200 | 25H2 | Oui | Teste mainteneur + [capture README](../docs/assets/clear-desktop-win11.png) |
-| 22621 (21H2 barre classique) | 11 21H2 | Partiel | SWCA seul parfois suffisant ; TAP selon shell |
+| 22000 (21H2 barre classique) | 11 21H2 | Partiel | SWCA seul parfois suffisant ; TAP selon shell |
 
 ## Non supporte
 
 - Windows 10 (barre non XAML 25H2-style)
+- Windows 11 ARM64 / x86 (binaires x64 uniquement ; garde `IsWow64Process2` dans `inject-once.exe` et `setup.ps1`)
 - Serveur / sans shell Explorer interactif
 
 ## Apres une MAJ Windows

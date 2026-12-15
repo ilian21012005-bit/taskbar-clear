@@ -153,6 +153,43 @@ static bool AlreadyLoaded(DWORD pid)
     return false;
 }
 
+typedef BOOL(WINAPI* PFN_IsWow64Process2)(HANDLE hProcess, USHORT* pProcessMachine, USHORT* pNativeMachine);
+
+static bool CheckExplorerArchitecture(HANDLE hProcess, std::string& summary)
+{
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    auto pfnIsWow64Process2 = k32
+        ? reinterpret_cast<PFN_IsWow64Process2>(GetProcAddress(k32, "IsWow64Process2"))
+        : nullptr;
+    if (!pfnIsWow64Process2) {
+        return true;
+    }
+
+    USHORT selfProc = 0;
+    USHORT selfNative = 0;
+    USHORT targetProc = 0;
+    USHORT targetNative = 0;
+    if (!pfnIsWow64Process2(GetCurrentProcess(), &selfProc, &selfNative) ||
+        !pfnIsWow64Process2(hProcess, &targetProc, &targetNative)) {
+        return true;
+    }
+
+    if (!IsCompatibleTargetArchitecture(selfProc, selfNative, targetProc, targetNative)) {
+        char buf[192];
+        _snprintf_s(
+            buf,
+            _TRUNCATE,
+            "ERREUR: architecture incompatible (self=0x%04X/0x%04X, explorer=0x%04X/0x%04X, x64 requis)",
+            static_cast<unsigned>(selfProc),
+            static_cast<unsigned>(selfNative),
+            static_cast<unsigned>(targetProc),
+            static_cast<unsigned>(targetNative));
+        summary = buf;
+        return false;
+    }
+    return true;
+}
+
 static bool Inject(DWORD pid, const std::wstring& dllPath, std::string& summary)
 {
     HANDLE hProcess = OpenProcess(
@@ -162,6 +199,11 @@ static bool Inject(DWORD pid, const std::wstring& dllPath, std::string& summary)
         pid);
     if (!hProcess) {
         summary = FormatWin32Error("OpenProcess(explorer)", GetLastError());
+        return false;
+    }
+
+    if (!CheckExplorerArchitecture(hProcess, summary)) {
+        CloseHandle(hProcess);
         return false;
     }
 
@@ -210,10 +252,14 @@ static bool Inject(DWORD pid, const std::wstring& dllPath, std::string& summary)
     }
 
     DWORD exitCode = 0;
-    GetExitCodeThread(hThread, &exitCode);
+    BOOL gotExit = GetExitCodeThread(hThread, &exitCode);
     CloseHandle(hThread);
     VirtualFreeEx(hProcess, remote, 0, MEM_RELEASE);
     CloseHandle(hProcess);
+
+    if (!gotExit) {
+        exitCode = 0;
+    }
 
     if (exitCode == 0 && !AlreadyLoaded(pid)) {
         summary = "ERREUR: LoadLibraryW a retourne NULL dans explorer (GetLastError=0)";
@@ -274,27 +320,50 @@ static void AppendLogonLine(const std::string& line)
     CreateDirectoryW(dir.c_str(), nullptr);
     std::wstring logPath = dir + L"\\inject-at-logon.log";
 
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char entry[640];
+    int n = _snprintf_s(
+        entry,
+        _TRUNCATE,
+        "%04u-%02u-%02u %02u:%02u:%02u  %s\r\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        line.c_str());
+    if (n <= 0) {
+        return;
+    }
+
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\TaskbarClear_LogMutex");
+    bool locked = false;
+    if (hMutex) {
+        DWORD w = WaitForSingleObject(hMutex, 1000);
+        locked = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+    }
+
     std::string existing;
-    HANDLE hRead = CreateFileW(
-        logPath.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (hRead != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER size{};
-        if (GetFileSizeEx(hRead, &size) && size.QuadPart > 65536 && size.QuadPart < 4194304) {
-            existing.resize(static_cast<size_t>(size.QuadPart));
-            DWORD readBytes = 0;
-            if (ReadFile(hRead, &existing[0], static_cast<DWORD>(existing.size()), &readBytes, nullptr)) {
-                existing.resize(readBytes);
-            } else {
-                existing.clear();
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &fad)) {
+        ULONGLONG fileSize = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        if (fileSize > 65536ULL && fileSize < 4194304ULL) {
+            HANDLE hRead = CreateFileW(
+                logPath.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            if (hRead != INVALID_HANDLE_VALUE) {
+                existing.resize(static_cast<size_t>(fileSize));
+                DWORD readBytes = 0;
+                if (ReadFile(hRead, &existing[0], static_cast<DWORD>(existing.size()), &readBytes, nullptr)) {
+                    existing.resize(readBytes);
+                } else {
+                    existing.clear();
+                }
+                CloseHandle(hRead);
             }
         }
-        CloseHandle(hRead);
     }
 
     if (!existing.empty()) {
@@ -316,19 +385,6 @@ static void AppendLogonLine(const std::string& line)
         }
     }
 
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    char entry[640];
-    int n = _snprintf_s(
-        entry,
-        _TRUNCATE,
-        "%04u-%02u-%02u %02u:%02u:%02u  %s\r\n",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
-        line.c_str());
-    if (n <= 0) {
-        return;
-    }
-
     HANDLE hAppend = CreateFileW(
         logPath.c_str(),
         FILE_APPEND_DATA,
@@ -341,6 +397,34 @@ static void AppendLogonLine(const std::string& line)
         DWORD written = 0;
         WriteFile(hAppend, entry, static_cast<DWORD>(n), &written, nullptr);
         CloseHandle(hAppend);
+    }
+
+    if (hMutex) {
+        if (locked) {
+            ReleaseMutex(hMutex);
+        }
+        CloseHandle(hMutex);
+    }
+}
+
+static void AttachParentConsoleIfInteractive()
+{
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    bool outRedirected = (hOut != nullptr && hOut != INVALID_HANDLE_VALUE && GetFileType(hOut) != FILE_TYPE_UNKNOWN);
+    bool errRedirected = (hErr != nullptr && hErr != INVALID_HANDLE_VALUE && GetFileType(hErr) != FILE_TYPE_UNKNOWN);
+    if (outRedirected && errRedirected) {
+        return;
+    }
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
+        return;
+    }
+    FILE* dummy = nullptr;
+    if (!outRedirected) {
+        freopen_s(&dummy, "CONOUT$", "w", stdout);
+    }
+    if (!errRedirected) {
+        freopen_s(&dummy, "CONOUT$", "w", stderr);
     }
 }
 
@@ -358,6 +442,10 @@ int wmain(int argc, wchar_t** argv)
         } else if (wcscmp(argv[i], L"--delay-sec") == 0 && i + 1 < argc) {
             delaySec = _wtoi(argv[++i]);
         }
+    }
+
+    if (!logonMode) {
+        AttachParentConsoleIfInteractive();
     }
 
     std::wstring dllPath;

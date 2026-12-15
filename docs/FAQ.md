@@ -18,7 +18,7 @@ Le module optionnel `visual-clean` ne modifie que le registre (animations OFF).
 
 `inject-once.exe` utilise `CreateRemoteThread` + `LoadLibrary` dans `explorer.exe` — pattern proche de certains malwares.
 
-**Solution** : `.\add-defender-exclusion.ps1` (dossier `bin\` uniquement) ou compilation locale + confiance explicite.
+**Solution** : `.\add-defender-exclusion.ps1` (cible uniquement `bin\inject-once.exe` et `bin\TaskbarClear.dll`) ou compilation locale + confiance explicite.
 
 ## Clear vs TranslucentTB / Windhawk ?
 

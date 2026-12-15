@@ -184,3 +184,25 @@ inline int RunRetryLoop(
     }
     return lastCode;
 }
+
+constexpr uint16_t kMachineUnknown = 0x0000u;
+constexpr uint16_t kMachineAmd64   = 0x8664u;
+constexpr uint16_t kMachineArm64   = 0xAA64u;
+constexpr uint16_t kMachineI386    = 0x014Cu;
+
+inline uint16_t ResolveEffectiveMachine(uint16_t processMachine, uint16_t nativeMachine)
+{
+    return (processMachine != kMachineUnknown) ? processMachine : nativeMachine;
+}
+
+inline bool IsCompatibleTargetArchitecture(
+    uint16_t selfProcessMachine,
+    uint16_t selfNativeMachine,
+    uint16_t targetProcessMachine,
+    uint16_t targetNativeMachine,
+    uint16_t requiredMachine = kMachineAmd64)
+{
+    uint16_t selfEff = ResolveEffectiveMachine(selfProcessMachine, selfNativeMachine);
+    uint16_t targetEff = ResolveEffectiveMachine(targetProcessMachine, targetNativeMachine);
+    return selfEff == requiredMachine && targetEff == requiredMachine;
+}
