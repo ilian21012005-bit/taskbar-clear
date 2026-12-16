@@ -7,7 +7,9 @@
 #include <windows.h>
 #include <psapi.h>
 #include "InjectCore.h"
+#include "../TaskbarClear/TaskbarClearStatus.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,15 +110,10 @@ static DWORD FindExplorerPid()
     return pid;
 }
 
-static bool AlreadyLoaded(DWORD pid)
+static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std::wstring& outRemotePath)
 {
-    wchar_t markerName[64];
-    swprintf_s(markerName, L"Local\\TaskbarClear_Loaded_%lu", static_cast<unsigned long>(pid));
-    HANDLE hMarker = OpenEventW(SYNCHRONIZE, FALSE, markerName);
-    if (hMarker) {
-        CloseHandle(hMarker);
-        return true;
-    }
+    outRemoteBase = nullptr;
+    outRemotePath.clear();
 
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hProcess) {
@@ -144,6 +141,8 @@ static bool AlreadyLoaded(DWORD pid)
     for (DWORD i = 0; i < count; ++i) {
         if (GetModuleFileNameExW(hProcess, modules[i], modulePath, MAX_PATH) &&
             IsTaskbarClearModulePath(modulePath)) {
+            outRemoteBase = modules[i];
+            outRemotePath = modulePath;
             CloseHandle(hProcess);
             return true;
         }
@@ -151,6 +150,111 @@ static bool AlreadyLoaded(DWORD pid)
 
     CloseHandle(hProcess);
     return false;
+}
+
+static bool AlreadyLoaded(DWORD pid)
+{
+    wchar_t markerName[64];
+    swprintf_s(markerName, L"Local\\TaskbarClear_Loaded_%lu", static_cast<unsigned long>(pid));
+    HANDLE hMarker = OpenEventW(SYNCHRONIZE, FALSE, markerName);
+    if (hMarker) {
+        CloseHandle(hMarker);
+        return true;
+    }
+
+    HMODULE remoteBase = nullptr;
+    std::wstring remotePath;
+    return FindLoadedTaskbarClearModule(pid, remoteBase, remotePath);
+}
+
+static bool ReadTapStatus(DWORD pid, TaskbarClearStatus& outStatus)
+{
+    wchar_t mapName[64];
+    swprintf_s(mapName, L"Local\\TaskbarClear_Status_%lu", static_cast<unsigned long>(pid));
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName);
+    if (!hMap) {
+        return false;
+    }
+
+    void* rawView = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, sizeof(TaskbarClearStatus));
+    if (!rawView) {
+        CloseHandle(hMap);
+        return false;
+    }
+
+    const volatile auto* view = static_cast<const volatile TaskbarClearStatus*>(rawView);
+    uint32_t ver = view->version;
+    if (ver != kTaskbarClearStatusVersion) {
+        UnmapViewOfFile(rawView);
+        CloseHandle(hMap);
+        return false;
+    }
+
+    outStatus.version = ver;
+    outStatus.inProgress = view->inProgress;
+    outStatus.stage = view->stage;
+    outStatus.lastHr = view->lastHr;
+    outStatus.attempts = view->attempts;
+    outStatus.totalElements = view->totalElements;
+    outStatus.matchedRects = view->matchedRects;
+    outStatus.appliedRects = view->appliedRects;
+    outStatus.firstHr = view->firstHr;
+    outStatus.ixdeOkCount = view->ixdeOkCount;
+    outStatus.factoryCalls = view->factoryCalls;
+    outStatus.siteCalls = view->siteCalls;
+
+    UnmapViewOfFile(rawView);
+    CloseHandle(hMap);
+    return true;
+}
+
+static bool WaitForTapReady(DWORD pid, DWORD timeoutMs, TaskbarClearStatus& outStatus)
+{
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        if (ReadTapStatus(pid, outStatus)) {
+            if (IsTapActiveStage(outStatus.stage)) {
+                ULONGLONG graceStart = GetTickCount64();
+                while (outStatus.appliedRects <= 0 && (GetTickCount64() - graceStart) < 600ULL) {
+                    Sleep(50);
+                    if (!ReadTapStatus(pid, outStatus)) {
+                        break;
+                    }
+                }
+                return true;
+            }
+            if (outStatus.inProgress == 0 && outStatus.stage == StageFailed) {
+                return false;
+            }
+        }
+
+        if (GetTickCount64() - start >= timeoutMs) {
+            return ReadTapStatus(pid, outStatus) && IsTapActiveStage(outStatus.stage);
+        }
+        Sleep(100);
+    }
+}
+
+static std::string FormatTapFailureSummary(const char* prefix, DWORD pid, const TaskbarClearStatus& status)
+{
+    char buf[320];
+    _snprintf_s(
+        buf,
+        _TRUNCATE,
+        "%s PID %lu (stage=%s, hr=0x%08lX, firstHr=0x%08lX, ixdeOk=%ld, factory=%ld, site=%ld, attempts=%ld, elements=%ld, matched=%ld, applied=%ld)",
+        prefix,
+        static_cast<unsigned long>(pid),
+        TaskbarClearStageName(status.stage),
+        static_cast<unsigned long>(status.lastHr),
+        static_cast<unsigned long>(status.firstHr),
+        static_cast<long>(status.ixdeOkCount),
+        static_cast<long>(status.factoryCalls),
+        static_cast<long>(status.siteCalls),
+        static_cast<long>(status.attempts),
+        static_cast<long>(status.totalElements),
+        static_cast<long>(status.matchedRects),
+        static_cast<long>(status.appliedRects));
+    return std::string(buf);
 }
 
 typedef BOOL(WINAPI* PFN_IsWow64Process2)(HANDLE hProcess, USHORT* pProcessMachine, USHORT* pNativeMachine);
@@ -190,8 +294,10 @@ static bool CheckExplorerArchitecture(HANDLE hProcess, std::string& summary)
     return true;
 }
 
-static bool Inject(DWORD pid, const std::wstring& dllPath, std::string& summary)
+static bool Inject(DWORD pid, const std::wstring& dllPath, DWORD& outModuleLow, std::string& summary)
 {
+    outModuleLow = 0;
+
     HANDLE hProcess = OpenProcess(
         PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
         PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
@@ -266,14 +372,82 @@ static bool Inject(DWORD pid, const std::wstring& dllPath, std::string& summary)
         return false;
     }
 
-    char buf[160];
-    _snprintf_s(
-        buf,
-        _TRUNCATE,
-        "OK  TaskbarClear injecte dans explorer PID %lu (module=0x%lX), sortie.",
-        static_cast<unsigned long>(pid),
-        static_cast<unsigned long>(exitCode));
-    summary = buf;
+    outModuleLow = exitCode;
+    return true;
+}
+
+static bool TriggerRemoteRetry(
+    DWORD pid,
+    HMODULE remoteBase,
+    const std::wstring& remotePath,
+    const std::wstring& dllPath,
+    std::string& summary)
+{
+    std::wstring canonicalRemote = GetCanonicalPath(remotePath, false);
+    if (canonicalRemote.empty() || !EqualsIgnoreCaseW(canonicalRemote, dllPath)) {
+        char buf[192];
+        _snprintf_s(
+            buf,
+            _TRUNCATE,
+            "ERREUR: ancienne version de TaskbarClear.dll chargee dans explorer PID %lu - redemarrer explorer.exe puis relancer apply.cmd",
+            static_cast<unsigned long>(pid));
+        summary = buf;
+        return false;
+    }
+
+    HMODULE localMod = LoadLibraryExW(dllPath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!localMod) {
+        summary = FormatWin32Error("LoadLibraryExW(TaskbarClear.dll)", GetLastError());
+        return false;
+    }
+
+    FARPROC localProc = GetProcAddress(localMod, "TaskbarClearRetry");
+    uintptr_t modAddr = reinterpret_cast<uintptr_t>(localMod);
+    uintptr_t procAddr = reinterpret_cast<uintptr_t>(localProc);
+    if (!localProc || procAddr < modAddr) {
+        DWORD err = GetLastError();
+        FreeLibrary(localMod);
+        summary = FormatWin32Error("GetProcAddress(TaskbarClearRetry)", err);
+        return false;
+    }
+    uintptr_t rva = procAddr - modAddr;
+    FreeLibrary(localMod);
+
+    HANDLE hProcess = OpenProcess(
+        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+        FALSE,
+        pid);
+    if (!hProcess) {
+        summary = FormatWin32Error("OpenProcess(explorer)", GetLastError());
+        return false;
+    }
+
+    if (!CheckExplorerArchitecture(hProcess, summary)) {
+        CloseHandle(hProcess);
+        return false;
+    }
+
+    auto remoteRetry = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+        reinterpret_cast<uintptr_t>(remoteBase) + rva);
+    HANDLE hThread = CreateRemoteThread(hProcess, nullptr, 0, remoteRetry, nullptr, 0, nullptr);
+    if (!hThread) {
+        summary = FormatWin32Error("CreateRemoteThread(TaskbarClearRetry)", GetLastError());
+        CloseHandle(hProcess);
+        return false;
+    }
+
+    DWORD waitRes = WaitForSingleObject(hThread, 5000);
+    if (waitRes != WAIT_OBJECT_0) {
+        DWORD err = (waitRes == WAIT_FAILED) ? GetLastError() : WAIT_TIMEOUT;
+        CloseHandle(hThread);
+        CloseHandle(hProcess);
+        summary = FormatWin32Error("WaitForSingleObject(TaskbarClearRetry)", err);
+        return false;
+    }
+
+    CloseHandle(hThread);
+    CloseHandle(hProcess);
     return true;
 }
 
@@ -294,18 +468,107 @@ static int RunSingleAttempt(const std::wstring& dllPath, std::string& summary)
         return 1;
     }
 
-    if (AlreadyLoaded(pid)) {
-        char buf[128];
+    TaskbarClearStatus status{};
+    bool hasStatus = ReadTapStatus(pid, status);
+    if (hasStatus && IsTapActiveStage(status.stage)) {
+        char buf[192];
         _snprintf_s(
             buf,
             _TRUNCATE,
-            "OK  TaskbarClear deja charge dans explorer PID %lu, sortie.",
-            static_cast<unsigned long>(pid));
+            "OK  TaskbarClear deja actif dans explorer PID %lu (stage=%s, matched=%ld, applied=%ld), sortie.",
+            static_cast<unsigned long>(pid),
+            TaskbarClearStageName(status.stage),
+            static_cast<long>(status.matchedRects),
+            static_cast<long>(status.appliedRects));
         summary = buf;
         return 0;
     }
 
-    return Inject(pid, dllPath, summary) ? 0 : 2;
+    HMODULE remoteBase = nullptr;
+    std::wstring remotePath;
+    bool hasModule = FindLoadedTaskbarClearModule(pid, remoteBase, remotePath);
+    if (hasModule && hasStatus) {
+        if (status.inProgress == 0) {
+            if (!TriggerRemoteRetry(pid, remoteBase, remotePath, dllPath, summary)) {
+                return 2;
+            }
+        }
+        if (WaitForTapReady(pid, 25000, status)) {
+            char buf[224];
+            _snprintf_s(
+                buf,
+                _TRUNCATE,
+                "OK  TaskbarClear reactive dans explorer PID %lu (stage=%s, attempts=%ld, matched=%ld, applied=%ld), sortie.",
+                static_cast<unsigned long>(pid),
+                TaskbarClearStageName(status.stage),
+                static_cast<long>(status.attempts),
+                static_cast<long>(status.matchedRects),
+                static_cast<long>(status.appliedRects));
+            summary = buf;
+            return 0;
+        }
+        summary = FormatTapFailureSummary("ERREUR: TAP echec dans explorer", pid, status);
+        return 3;
+    }
+
+    if (hasModule && !hasStatus) {
+        char buf[224];
+        _snprintf_s(
+            buf,
+            _TRUNCATE,
+            "ERREUR: ancienne TaskbarClear.dll chargee dans explorer PID %lu (sans diagnostic) - redemarrer explorer.exe puis relancer apply.cmd",
+            static_cast<unsigned long>(pid));
+        summary = buf;
+        return 4;
+    }
+
+    DWORD modLow = 0;
+    if (!Inject(pid, dllPath, modLow, summary)) {
+        return 2;
+    }
+
+    if (WaitForTapReady(pid, 25000, status)) {
+        char buf[224];
+        _snprintf_s(
+            buf,
+            _TRUNCATE,
+            "OK  TaskbarClear actif dans explorer PID %lu (module=0x%lX, attempts=%ld, matched=%ld, applied=%ld), sortie.",
+            static_cast<unsigned long>(pid),
+            static_cast<unsigned long>(modLow),
+            static_cast<long>(status.attempts),
+            static_cast<long>(status.matchedRects),
+            static_cast<long>(status.appliedRects));
+        summary = buf;
+        return 0;
+    }
+
+    if (ReadTapStatus(pid, status)) {
+        if (IsTapActiveStage(status.stage)) {
+            char buf[224];
+            _snprintf_s(
+                buf,
+                _TRUNCATE,
+                "OK  TaskbarClear actif dans explorer PID %lu (module=0x%lX, attempts=%ld, matched=%ld, applied=%ld), sortie.",
+                static_cast<unsigned long>(pid),
+                static_cast<unsigned long>(modLow),
+                static_cast<long>(status.attempts),
+                static_cast<long>(status.matchedRects),
+                static_cast<long>(status.appliedRects));
+            summary = buf;
+            return 0;
+        }
+        summary = FormatTapFailureSummary("ERREUR: TAP echec apres injection dans explorer", pid, status);
+        return 3;
+    }
+
+    char buf[160];
+    _snprintf_s(
+        buf,
+        _TRUNCATE,
+        "ERREUR: TaskbarClear injecte dans explorer PID %lu mais statut TAP indisponible",
+        static_cast<unsigned long>(pid));
+    summary = buf;
+    return 3;
 }
 
 static void AppendLogonLine(const std::string& line)
@@ -475,7 +738,7 @@ int wmain(int argc, wchar_t** argv)
         [&](int attempt) -> int {
             std::string summary;
             int rc = RunSingleAttempt(dllPath, summary);
-            char logBuf[512];
+            char logBuf[640];
             _snprintf_s(
                 logBuf,
                 _TRUNCATE,

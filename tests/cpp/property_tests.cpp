@@ -465,6 +465,8 @@ struct MockVisualTreeService3 final : public IVisualTreeService3 {
     std::atomic<int> adviseCount{0};
     std::atomic<int> unadviseCount{0};
     std::atomic<int> getChainCount{0};
+    HRESULT adviseHr = S_OK;
+    bool succeedApply = false;
     HANDLE onAdviseEntered = nullptr;
     HANDLE allowAdviseReturn = nullptr;
     HANDLE onUnadviseDone = nullptr;
@@ -503,7 +505,7 @@ struct MockVisualTreeService3 final : public IVisualTreeService3 {
         if (allowAdviseReturn) {
             WaitForSingleObject(allowAdviseReturn, 5000);
         }
-        return S_OK;
+        return adviseHr;
     }
 
     HRESULT STDMETHODCALLTYPE UnadviseVisualTreeChange(IVisualTreeServiceCallback*) override
@@ -516,14 +518,42 @@ struct MockVisualTreeService3 final : public IVisualTreeService3 {
     }
 
     HRESULT STDMETHODCALLTYPE GetEnums(unsigned int*, EnumType**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE CreateInstance(BSTR, BSTR, InstanceHandle*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CreateInstance(BSTR, BSTR, InstanceHandle* pInstanceHandle) override
+    {
+        if (!succeedApply) {
+            return E_NOTIMPL;
+        }
+        if (pInstanceHandle) {
+            *pInstanceHandle = 42;
+        }
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetPropertyValuesChain(
-        InstanceHandle, unsigned int*, PropertyChainSource**, unsigned int*, PropertyChainValue**) override
+        InstanceHandle, unsigned int* pSourceCount, PropertyChainSource** ppPropertySources, unsigned int* pPropertyCount, PropertyChainValue** ppPropertyValues) override
     {
         getChainCount.fetch_add(1, std::memory_order_acq_rel);
-        return E_FAIL;
+        if (!succeedApply) {
+            return E_FAIL;
+        }
+        auto* vals = static_cast<PropertyChainValue*>(CoTaskMemAlloc(sizeof(PropertyChainValue) * 2));
+        if (!vals) {
+            return E_OUTOFMEMORY;
+        }
+        std::memset(vals, 0, sizeof(PropertyChainValue) * 2);
+        vals[0].PropertyName = SysAllocString(L"Fill");
+        vals[0].Index = 1;
+        vals[1].PropertyName = SysAllocString(L"Opacity");
+        vals[1].Index = 2;
+        *pSourceCount = 0;
+        *ppPropertySources = nullptr;
+        *pPropertyCount = 2;
+        *ppPropertyValues = vals;
+        return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE SetProperty(InstanceHandle, InstanceHandle, unsigned int) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetProperty(InstanceHandle, InstanceHandle, unsigned int) override
+    {
+        return succeedApply ? S_OK : E_NOTIMPL;
+    }
     HRESULT STDMETHODCALLTYPE ClearProperty(InstanceHandle, unsigned int) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetCollectionCount(InstanceHandle, unsigned int*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE GetCollectionElements(
@@ -621,26 +651,34 @@ static void TestSiteLifecycleAndConcurrency()
         CloseHandle(mock.onUnadviseDone);
     }
 
-    // 3. Direct Release() without SetSite(nullptr) still Unadvises cleanly
+    // 3. Windows.UI.Xaml.dll lifecycle: immediate site->Release() after SetSite() must NOT detach watcher
     {
+        TaskbarClearStatus releaseStatus{};
+        releaseStatus.version = kTaskbarClearStatusVersion;
+        g_statusView.store(&releaseStatus, std::memory_order_release);
+
         MockVisualTreeService3 mock;
         mock.onAdviseEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        mock.onUnadviseDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        PROP_ASSERT(mock.onAdviseEntered && mock.onUnadviseDone);
+        mock.allowAdviseReturn = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        PROP_ASSERT(mock.onAdviseEntered && mock.allowAdviseReturn);
 
         auto* site = new TaskbarTAPSite();
         PROP_ASSERT(site->SetSite(static_cast<IVisualTreeService3*>(&mock)) == S_OK);
         PROP_ASSERT(WaitForSingleObject(mock.onAdviseEntered, 5000) == WAIT_OBJECT_0);
-        PROP_ASSERT(WaitForGlobalRefCount(2, 5000));
 
+        // Release site immediately while AdviseVisualTreeChange is still running
         site->Release();
-        PROP_ASSERT(WaitForSingleObject(mock.onUnadviseDone, 5000) == WAIT_OBJECT_0);
-        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 1);
-        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        SetEvent(mock.allowAdviseReturn);
+
+        PROP_ASSERT(WaitForGlobalRefCount(0, 5000));
+        PROP_ASSERT(mock.adviseCount.load(std::memory_order_acquire) == 1);
+        PROP_ASSERT(mock.unadviseCount.load(std::memory_order_acquire) == 0);
+        PROP_ASSERT(releaseStatus.stage == StageAdvise);
         PROP_ASSERT(mock.m_refCount.load(std::memory_order_acquire) == 1);
 
+        g_statusView.store(nullptr, std::memory_order_release);
         CloseHandle(mock.onAdviseEntered);
-        CloseHandle(mock.onUnadviseDone);
+        CloseHandle(mock.allowAdviseReturn);
     }
 
     // 4. Detach before AdviseIfActive + OnVisualTreeChange after Detach
@@ -693,6 +731,95 @@ static void TestSiteLifecycleAndConcurrency()
     PROP_ASSERT(!ShouldContinueIxdeRetries(60, 0, 1000ULL));
     PROP_ASSERT(!ShouldContinueIxdeRetries(2, 2, 1000ULL));
     PROP_ASSERT(!ShouldContinueIxdeRetries(1, 0, 90000ULL));
+
+    // 7. TaskbarClearStatus telemetry transitions & stage helpers
+    {
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageFailed), "failed") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageInit), "init") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageLoadWux), "load-wux") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageIxde), "ixde") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageSetSite), "set-site") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageAdvise), "advise-ok") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageApplied), "applied") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(99), "unknown") == 0);
+
+        PROP_ASSERT(!IsTapActiveStage(StageFailed));
+        PROP_ASSERT(!IsTapActiveStage(StageSetSite));
+        PROP_ASSERT(IsTapActiveStage(StageAdvise));
+        PROP_ASSERT(IsTapActiveStage(StageApplied));
+
+        TaskbarClearStatus status{};
+        status.version = kTaskbarClearStatusVersion;
+        g_statusView.store(&status, std::memory_order_release);
+
+        MockVisualTreeService3 mock;
+        mock.succeedApply = true;
+        mock.onAdviseEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        mock.onUnadviseDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        PROP_ASSERT(mock.onAdviseEntered && mock.onUnadviseDone);
+
+        IClassFactory* factory = nullptr;
+        PROP_ASSERT(DllGetClassObject(CLSID_TaskbarTAPSite, IID_IClassFactory, reinterpret_cast<void**>(&factory)) == S_OK);
+        PROP_ASSERT(factory != nullptr);
+        PROP_ASSERT(status.factoryCalls == 1);
+
+        IObjectWithSite* siteObj = nullptr;
+        PROP_ASSERT(factory->CreateInstance(nullptr, IID_IObjectWithSite, reinterpret_cast<void**>(&siteObj)) == S_OK);
+        PROP_ASSERT(siteObj != nullptr);
+        PROP_ASSERT(siteObj->SetSite(static_cast<IVisualTreeService3*>(&mock)) == S_OK);
+        PROP_ASSERT(status.siteCalls == 1);
+        PROP_ASSERT(WaitForSingleObject(mock.onAdviseEntered, 5000) == WAIT_OBJECT_0);
+        // factory (+1) + siteObj (+1) + watcher (+1) once AdviseVisualTreeThreadProc exits
+        PROP_ASSERT(WaitForGlobalRefCount(3, 5000));
+        PROP_ASSERT(status.lastHr == S_OK);
+        PROP_ASSERT(status.stage == StageAdvise);
+
+        auto* watcher = new VisualTreeWatcher(static_cast<IVisualTreeService3*>(&mock));
+        VisualElement nonTarget{};
+        nonTarget.Name = const_cast<BSTR>(L"RootGrid");
+        nonTarget.Type = const_cast<BSTR>(L"Windows.UI.Xaml.Controls.Grid");
+        nonTarget.Handle = 10;
+        PROP_ASSERT(watcher->OnVisualTreeChange(ParentChildRelation{}, nonTarget, Add) == S_OK);
+        PROP_ASSERT(status.totalElements == 1);
+        PROP_ASSERT(status.matchedRects == 0);
+        PROP_ASSERT(status.appliedRects == 0);
+        PROP_ASSERT(status.stage == StageAdvise);
+
+        VisualElement target{};
+        target.Name = const_cast<BSTR>(L"BackgroundFill");
+        target.Type = const_cast<BSTR>(L"Windows.UI.Xaml.Shapes.Rectangle");
+        target.Handle = 11;
+        PROP_ASSERT(watcher->OnVisualTreeChange(ParentChildRelation{}, target, Add) == S_OK);
+        PROP_ASSERT(status.totalElements == 2);
+        PROP_ASSERT(status.matchedRects == 1);
+        PROP_ASSERT(status.appliedRects == 1);
+        PROP_ASSERT(status.stage == StageApplied);
+
+        // Re-running AdviseIfActive must not downgrade StageApplied -> StageAdvise
+        watcher->AdviseIfActive(static_cast<IVisualTreeService3*>(&mock));
+        PROP_ASSERT(status.stage == StageApplied);
+
+        watcher->Release();
+        PROP_ASSERT(siteObj->SetSite(nullptr) == S_OK);
+        siteObj->Release();
+        factory->Release();
+        PROP_ASSERT(WaitForSingleObject(mock.onUnadviseDone, 5000) == WAIT_OBJECT_0);
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+        CloseHandle(mock.onAdviseEntered);
+        CloseHandle(mock.onUnadviseDone);
+
+        // Advise failure propagates HRESULT & StageFailed
+        MockVisualTreeService3 failMock;
+        failMock.adviseHr = E_FAIL;
+        auto* failWatcher = new VisualTreeWatcher(static_cast<IVisualTreeService3*>(&failMock));
+        failWatcher->AdviseIfActive(static_cast<IVisualTreeService3*>(&failMock));
+        PROP_ASSERT(status.lastHr == E_FAIL);
+        PROP_ASSERT(status.stage == StageFailed);
+        failWatcher->Release();
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
+
+        g_statusView.store(nullptr, std::memory_order_release);
+    }
 }
 
 int main()

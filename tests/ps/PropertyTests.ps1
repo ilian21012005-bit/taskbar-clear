@@ -252,6 +252,7 @@ Assert-True ($sampleExeCmd -match '/SUBSYSTEM:WINDOWS\s+/ENTRY:wmainCRTStartup')
 Write-Host '=== Property 9: Static C++ invariants ==='
 $defText = Get-Content -LiteralPath (Join-Path $root 'native\TaskbarClear\TaskbarClear.def') -Raw
 Assert-True ($defText -notmatch 'SetTaskbar|GetTaskbarTAPVersion') 'Dead IPC exports still in TaskbarClear.def'
+Assert-True ($defText -match 'TaskbarClearRetry') 'TaskbarClearRetry export missing in TaskbarClear.def'
 $cppText = Get-Content -LiteralPath (Join-Path $root 'native\TaskbarClear\TaskbarClear.cpp') -Raw
 Assert-True ($cppText -notmatch 'WH_CALLWNDPROC|SetWindowsHookEx') 'Broken WH_CALLWNDPROC hook still present'
 Assert-True ($cppText -match 'E_POINTER' -and $cppText -match 'SRWLOCK') 'Missing COM safety checks'
@@ -359,7 +360,7 @@ if errorlevel 1 exit /b 1
     $injectImports = Get-Content -LiteralPath (Join-Path $testOut 'inject-imports.txt') -Raw
     Assert-True ($injectImports -notmatch 'VCRUNTIME140|MSVCP140') 'inject-once.exe must not import VCRUNTIME140 or MSVCP140'
     $exports = Get-Content -LiteralPath (Join-Path $testOut 'exports.txt') -Raw
-    Assert-True ($exports -match 'DllGetClassObject' -and $exports -match 'DllCanUnloadNow') 'Expected COM exports missing'
+    Assert-True ($exports -match 'DllGetClassObject' -and $exports -match 'DllCanUnloadNow' -and $exports -match 'TaskbarClearRetry') 'Expected COM/retry exports missing'
     Assert-True ($exports -notmatch 'SetTaskbar|GetTaskbarTAPVersion') 'Dead IPC exports present in DLL'
     foreach ($hdrFile in @('dll-headers.txt', 'exe-headers.txt')) {
         $hdrContent = Get-Content -LiteralPath (Join-Path $testOut $hdrFile) -Raw

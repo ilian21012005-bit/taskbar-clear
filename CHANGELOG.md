@@ -4,6 +4,18 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-16
+
+### Added
+
+- Telemetrie memoire partagee zero I/O (`Local\TaskbarClear_Status_<pid>` via `native/TaskbarClear/TaskbarClearStatus.h`) et export `TaskbarClearRetry` permettant a `inject-once.exe` d'attendre la confirmation TAP reelle, de relancer sans redemarrer `explorer.exe` apres un echec et d'afficher `stage`, `hr`, `firstHr`, `ixdeOk`, `factory`, `site`, `attempts`, `elements`, `matched`, `applied`
+
+### Fixed
+
+- Regression v1.4.0 dans `TaskbarTAPSite::~TaskbarTAPSite()` : suppression de `m_pWatcher->Detach()` qui detachait `VisualTreeWatcher` des que `Windows.UI.Xaml.dll` appelait `site->Release()` immediatement apres `SetSite()` (le detachement explicite reste sur `SetSite(nullptr)`)
+- `InitializeXamlDiagnosticsEx` : passage de `L""` au lieu de `nullptr` pour `wszDllXamlDiagnostics` (evite `EINVAL` dans `_o_wcscpy_s` de `Windows.UI.Xaml.dll`)
+- Marqueur `Local\TaskbarClear_Loaded_<pid>` desormais cree uniquement apres reussite d'`AdviseVisualTreeChange`, reinitialisation de `g_selfInjectStarted` sur echec, reveil `WM_NULL` etendu a `DesktopWindowContentBridge`/`CoreWindow` et budget timeout porte a `20 s` (`3` timeouts max) ; binaires `bin\` et `CHECKSUMS.sha256` mis a jour et test C++ du cycle `SetSite -> Release` ajoute
+
 ## [1.4.0] - 2026-12-15
 
 ### Added

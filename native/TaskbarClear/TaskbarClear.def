@@ -2,3 +2,4 @@ LIBRARY TaskbarClear
 EXPORTS
     DllGetClassObject PRIVATE
     DllCanUnloadNow PRIVATE
+    TaskbarClearRetry PRIVATE
