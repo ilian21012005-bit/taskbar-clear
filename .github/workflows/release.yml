@@ -59,6 +59,13 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:RELEASE_TAG
-          gh release create "$tag" "${{ env.ZIP }}" `
-            --title "TaskbarClear $tag" `
-            --generate-notes
+          gh release view "$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" "${{ env.ZIP }}" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release asset for $tag" }
+          } else {
+            gh release create "$tag" "${{ env.ZIP }}" `
+              --title "TaskbarClear $tag" `
+              --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag" }
+          }
