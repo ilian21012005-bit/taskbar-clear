@@ -16,7 +16,7 @@ Principe non negociable : **aucun processus resident**, **aucun hook global jeux
 |----------|------|------|--------|
 | P0 | Tache **deverrouillage session** | Evenement only | Fait |
 | P0 | Logs **Release** desactives (`NDEBUG`) | Moins I/O disque | Fait |
-| P1 | Timeout IXDE borne (`15 s`, max `2` timeouts / `90 s`) | Boot only | Fait |
+| P1 | Timeout IXDE borne (`20 s`, max `3` timeouts / `90 s`) | Boot only | Fait |
 | P1 | Release GitHub + checksums | Confiance | Script `scripts/release-github.ps1` |
 | P2 | `setup.ps1 -Silent` | — | Fait |
 
