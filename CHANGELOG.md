@@ -4,6 +4,17 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-25
+
+### Added
+
+- Documentation et gouvernance OSS : `README.en.md`, `NOTICE.md`, `.github/dependabot.yml`, schema `docs/assets/architecture.svg` et nettoyage de la licence MIT SPDX (`#4`, `#7`)
+- Tests de proprietes C++ (`tests/cpp/property_tests.cpp`) et PowerShell (`tests/ps/PropertyTests.ps1`) renforces, verification de parite `CHECKSUMS.sha256` en CI et attestation de provenance (`actions/attest-build-provenance`) dans `.github/workflows/release.yml` (`#4`, `#7`)
+
+### Changed
+
+- Mise a jour des GitHub Actions epinglees (`actions/checkout@v7.0.1`, `actions/upload-artifact@v7.0.2`) (`#5`, `#6`)
+
 ### Security
 
 - `inject-once.exe` : verification stricte de l'image cible `%SystemRoot%\explorer.exe` via `QueryFullProcessImageNameW` + `IsTrustedExplorerImagePath` avant toute injection ou relance distante (protege contre reutilisation de PID et spoofing `Shell_TrayWnd`), rejet des reparse points/symlinks sur le dossier et fichier de log, et bornage des arguments `--attempts` (`1..20`) / `--delay-sec` (`0..300`)
@@ -131,7 +142,8 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - inject-once.exe (injection one-shot Explorer)
 - Tache planifiee TransparentTaskbar-Once
 
-[Unreleased]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.2...v1.3.0
