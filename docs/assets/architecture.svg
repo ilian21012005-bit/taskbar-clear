@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1310 508" width="1310" height="508" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">TaskbarClear — Architecture and Runtime Flow</title>
+  <desc id="arch-desc">Verified runtime flow from Logon/Unlock triggers to one-shot inject-once.exe (canonical explorer.exe verification, x64 check, anti-PID-reuse), LoadLibraryW into explorer.exe, InitializeXamlDiagnosticsEx and TaskbarClear.dll XAML TAP modifying BackgroundFill and BackgroundStroke rectangles, followed by injector exit with zero resident process.</desc>
+
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, 'Liberation Mono', monospace; }
+      .title { font-size: 21px; font-weight: 700; fill: #e6edf3; letter-spacing: -0.01em; }
+      .subtitle { font-size: 12.5px; fill: #8b949e; }
+      .badge-text { font-size: 11px; font-weight: 600; }
+      .card-title { font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .section-label { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; }
+      .body { font-size: 11px; fill: #c9d1d9; }
+      .muted { font-size: 10px; fill: #8b949e; }
+      .code { font-size: 9.8px; fill: #e6edf3; }
+      .code-sm { font-size: 9.4px; fill: #8b949e; }
+      .code-dim { font-size: 9.8px; fill: #8b949e; }
+      .arrow-label { font-size: 9.5px; font-weight: 600; fill: #8b949e; }
+      .boundary-label { font-size: 11px; font-weight: 700; fill: #58a6ff; }
+    </style>
+
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#39c5cf"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d29922"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#6e7681"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card (high-contrast on both GitHub light & dark themes) -->
+  <rect x="1" y="1" width="1308" height="506" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="35" class="sans title">TaskbarClear — Architecture &amp; Runtime Flow</text>
+  <text x="28" y="56" class="sans subtitle">Windows 11 (22H2+ / x64) · Standard user · Clear-only XAML TAP · Zero disk I/O in Release DLL</text>
+
+  <!-- Top-right badge -->
+  <rect x="1102" y="21" width="180" height="28" rx="14" fill="#12261e" stroke="#2ea043" stroke-width="1"/>
+  <circle cx="1120" cy="35" r="4" fill="#3fb950"/>
+  <text x="1132" y="39" class="sans badge-text" fill="#7ee787">0 resident process</text>
+
+  <!-- Header divider -->
+  <line x1="28" y1="72" x2="1282" y2="72" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Explorer.exe sandbox boundary -->
+  <rect x="580" y="88" width="504" height="260" rx="10" fill="#0c1929" stroke="#388bfd" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <text x="598" y="109" class="mono boundary-label">explorer.exe</text>
+  <text x="694" y="109" class="sans muted">(target process · x64 · no global hooks)</text>
+
+  <!-- Box 1: Triggers -->
+  <rect x="28" y="114" width="206" height="202" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="28" y="114" width="206" height="28" rx="8" fill="#1c2333"/>
+  <rect x="28" y="130" width="206" height="12" fill="#1c2333"/>
+  <line x1="28" y1="142" x2="234" y2="142" stroke="#30363d" stroke-width="1"/>
+  <text x="42" y="132" class="sans section-label" fill="#58a6ff">1. TRIGGERS</text>
+
+  <text x="42" y="164" class="mono code">TransparentTaskbar-Once</text>
+  <text x="42" y="179" class="sans muted">AtLogOn (+5s) · Limited</text>
+
+  <line x1="42" y1="191" x2="220" y2="191" stroke="#21262d" stroke-width="1"/>
+
+  <text x="42" y="209" class="mono code">TransparentTaskbar-Unlock</text>
+  <text x="42" y="224" class="sans muted">SessionUnlock (+5s)</text>
+
+  <line x1="42" y1="236" x2="220" y2="236" stroke="#21262d" stroke-width="1"/>
+
+  <text x="42" y="254" class="mono code">apply.cmd</text>
+  <text x="42" y="269" class="sans muted">Manual / interactive run</text>
+
+  <rect x="40" y="285" width="182" height="21" rx="4" fill="#0d1117" stroke="#21262d" stroke-width="1"/>
+  <text x="131" y="299" text-anchor="middle" class="sans muted">No PowerShell at boot</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="234" y1="214" x2="282" y2="214" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#arr-blue)"/>
+  <text x="259" y="203" text-anchor="middle" class="mono arrow-label">--logon</text>
+
+  <!-- Box 2: inject-once.exe -->
+  <rect x="286" y="114" width="252" height="202" rx="8" fill="#161b22" stroke="#39c5cf" stroke-width="1.2"/>
+  <rect x="286" y="114" width="252" height="28" rx="8" fill="#11242b"/>
+  <rect x="286" y="130" width="252" height="12" fill="#11242b"/>
+  <line x1="286" y1="142" x2="538" y2="142" stroke="#21464d" stroke-width="1"/>
+  <text x="300" y="132" class="sans section-label" fill="#39c5cf">2. ONE-SHOT INJECTOR</text>
+
+  <text x="300" y="164" class="mono card-title">inject-once.exe</text>
+  <text x="300" y="184" class="mono code">· FindWindowW("Shell_TrayWnd")</text>
+  <text x="300" y="201" class="mono code">· Canonical DLL &amp; explorer path</text>
+  <text x="300" y="218" class="mono code">· IsWow64Process2 (x64 guard)</text>
+  <text x="300" y="235" class="mono code">· GetProcessTimes (PID-reuse)</text>
+  <text x="300" y="252" class="mono code">· CreateRemoteThread(LoadLibraryW)</text>
+  <text x="300" y="269" class="mono code">· Wait status (&lt;=25s) · retry 3x</text>
+
+  <rect x="298" y="285" width="228" height="21" rx="4" fill="#12261e" stroke="#238636" stroke-width="1"/>
+  <text x="412" y="299" text-anchor="middle" class="sans badge-text" fill="#7ee787">Exits immediately after ready</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="538" y1="200" x2="594" y2="200" stroke="#39c5cf" stroke-width="1.6" marker-end="url(#arr-cyan)"/>
+  <text x="560" y="190" text-anchor="middle" class="mono arrow-label">Load</text>
+  <text x="560" y="215" text-anchor="middle" class="mono arrow-label">DLL</text>
+
+  <!-- Dashed telemetry feedback between explorer.exe and inject-once.exe -->
+  <path d="M 598 326 L 412 326 L 412 319" fill="none" stroke="#6e7681" stroke-width="1.15" stroke-dasharray="3 3" marker-end="url(#arr-muted)"/>
+  <text x="492" y="341" text-anchor="middle" class="mono code-dim">TaskbarClear_Status_&lt;PID&gt;</text>
+
+  <!-- Box 3: Bootstrap / IXDE -->
+  <rect x="598" y="122" width="214" height="158" rx="8" fill="#161b22" stroke="#d29922" stroke-width="1.2"/>
+  <rect x="598" y="122" width="214" height="26" rx="8" fill="#272115"/>
+  <rect x="598" y="136" width="214" height="12" fill="#272115"/>
+  <line x1="598" y1="148" x2="812" y2="148" stroke="#4d3d1b" stroke-width="1"/>
+  <text x="612" y="139" class="sans section-label" fill="#e3b341">3. XAML DIAGNOSTICS</text>
+
+  <text x="612" y="169" class="mono card-title">TaskbarClear.dll</text>
+  <text x="612" y="189" class="mono code">· DllMain → SelfInjectThread</text>
+  <text x="612" y="207" class="mono code">· Load Windows.UI.Xaml.dll</text>
+  <text x="612" y="222" class="mono code-sm">  LOAD_LIBRARY_SEARCH_SYSTEM32</text>
+  <text x="612" y="241" class="mono code">· InitializeXamlDiagnosticsEx</text>
+  <text x="612" y="258" class="mono code-dim">  CLSID_TaskbarTAPSite</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="812" y1="201" x2="848" y2="201" stroke="#d29922" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <text x="831" y="191" text-anchor="middle" class="mono arrow-label">COM</text>
+
+  <!-- Box 4: TAP XAML Watcher -->
+  <rect x="852" y="122" width="214" height="158" rx="8" fill="#161b22" stroke="#d29922" stroke-width="1.2"/>
+  <rect x="852" y="122" width="214" height="26" rx="8" fill="#272115"/>
+  <rect x="852" y="136" width="214" height="12" fill="#272115"/>
+  <line x1="852" y1="148" x2="1066" y2="148" stroke="#4d3d1b" stroke-width="1"/>
+  <text x="866" y="139" class="sans section-label" fill="#e3b341">4. TAP WATCHER</text>
+
+  <text x="866" y="169" class="mono code" font-weight="700">TaskbarTAPSite</text>
+  <text x="866" y="187" class="mono code">· SetSite → IVisualTreeService3</text>
+  <text x="866" y="205" class="mono code">· AdviseVisualTreeChange()</text>
+  <text x="866" y="223" class="mono code">· Zero-alloc hot-path filter:</text>
+  <text x="866" y="241" class="mono code" fill="#7ee787">  BackgroundFill (Rectangle)</text>
+  <text x="866" y="258" class="mono code" fill="#7ee787">  BackgroundStroke (Rectangle)</text>
+
+  <!-- Bottom strip inside explorer.exe -->
+  <rect x="598" y="294" width="468" height="40" rx="6" fill="#12261e" stroke="#2ea043" stroke-width="1.1"/>
+  <text x="832" y="311" text-anchor="middle" class="mono code" fill="#7ee787">ApplyClearToRectangle()</text>
+  <text x="832" y="326" text-anchor="middle" class="mono code-dim">Opacity = 0 (Double)  ·  Fill = Transparent (SolidColorBrush)</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="1066" y1="201" x2="1118" y2="201" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <text x="1102" y="191" text-anchor="middle" class="mono arrow-label">Detach</text>
+
+  <!-- Box 5: Clean state & unload -->
+  <rect x="1122" y="114" width="160" height="202" rx="8" fill="#161b22" stroke="#2ea043" stroke-width="1.2"/>
+  <rect x="1122" y="114" width="160" height="28" rx="8" fill="#12261e"/>
+  <rect x="1122" y="130" width="160" height="12" fill="#12261e"/>
+  <line x1="1122" y1="142" x2="1282" y2="142" stroke="#238636" stroke-width="1"/>
+  <text x="1136" y="132" class="sans section-label" fill="#3fb950">5. UNLOAD &amp; EXIT</text>
+
+  <text x="1136" y="164" class="mono code" fill="#7ee787">inject-once → exit</text>
+  <text x="1136" y="180" class="sans muted">0 resident daemon</text>
+
+  <line x1="1136" y1="192" x2="1268" y2="192" stroke="#21262d" stroke-width="1"/>
+
+  <text x="1136" y="211" class="sans body" font-weight="600">Detach / Cleanup</text>
+  <text x="1136" y="229" class="mono code-dim">SetSite(nullptr)</text>
+  <text x="1136" y="246" class="mono code-dim">UnadviseVisualTree</text>
+  <text x="1136" y="263" class="mono code-dim">DllCanUnloadNow()</text>
+
+  <rect x="1134" y="285" width="136" height="21" rx="4" fill="#0d1117" stroke="#21262d" stroke-width="1"/>
+  <text x="1202" y="299" text-anchor="middle" class="sans muted">Release: 0 disk I/O</text>
+
+  <!-- Bottom cards: IPC / Security / Recovery -->
+  <rect x="28" y="376" width="406" height="106" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="46" y="399" class="sans section-label" fill="#58a6ff">IPC &amp; LOGGING</text>
+  <text x="46" y="420" class="mono code">· Local\TaskbarClear_Status_&lt;PID&gt; (v2)</text>
+  <text x="46" y="439" class="mono code">· Local\TaskbarClear_Loaded_&lt;PID&gt;</text>
+  <text x="46" y="458" class="mono code-dim">· %LOCALAPPDATA%\transparent-taskbar\</text>
+  <text x="58" y="472" class="mono code-dim">inject-at-logon.log (mutex, bounded rotation)</text>
+
+  <rect x="452" y="376" width="406" height="106" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="470" y="399" class="sans section-label" fill="#39c5cf">SECURITY &amp; HARDENING</text>
+  <text x="470" y="420" class="mono code">· GetFinalPathNameByHandleW canonical checks</text>
+  <text x="470" y="439" class="mono code">· FILE_FLAG_OPEN_REPARSE_POINT log guards</text>
+  <text x="470" y="458" class="mono code">· /MT · /GUARD:CF · /CETCOMPAT · /Brepro</text>
+  <text x="470" y="472" class="mono code-dim">· bin/CHECKSUMS.sha256 + release provenance</text>
+
+  <rect x="876" y="376" width="406" height="106" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="894" y="399" class="sans section-label" fill="#3fb950">RECOVERY &amp; UNINSTALL</text>
+  <text x="894" y="420" class="mono code">· Export: TaskbarClearRetry (in DLL)</text>
+  <text x="894" y="439" class="mono code">· Re-verified creation time before retry</text>
+  <text x="894" y="458" class="mono code">· IXDE retry: max 60 attempts / 90s</text>
+  <text x="894" y="472" class="mono code-dim">· uninstall-all.ps1 -RestartExplorer</text>
+</svg>

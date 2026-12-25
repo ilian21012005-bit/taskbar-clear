@@ -5,6 +5,7 @@
 | Fichier | Usage |
 |---------|--------|
 | `clear-desktop-win11.png` | README — Clear sur build 26200 (25H2) |
+| `architecture.svg` | README — Flux d'architecture verifie (Logon/Unlock → TAP XAML → exit) |
 | `social-preview.svg` | Source banniere GitHub (1280×640) |
 
 ### Social preview GitHub

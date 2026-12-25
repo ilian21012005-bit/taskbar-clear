@@ -8,6 +8,7 @@
 #include <oleauto.h>
 #include <atomic>
 #include <cassert>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -215,6 +216,15 @@ static void TestZeroAllocHotPath()
 
     PROP_ASSERT(IsTargetTaskbarRect(L"BackgroundFill", L"Windows.UI.Xaml.Shapes.Rectangle"));
     PROP_ASSERT(IsTargetTaskbarRect(L"BackgroundStroke", L"Windows.UI.Xaml.Shapes.Rectangle"));
+    PROP_ASSERT(IsTargetTaskbarRect(L"BackgroundStroke", L"Rectangle"));
+    PROP_ASSERT(!IsTargetTaskbarRect(nullptr, L"Windows.UI.Xaml.Shapes.Rectangle"));
+    PROP_ASSERT(!IsTargetTaskbarRect(L"BackgroundFill", nullptr));
+    PROP_ASSERT(!IsTargetTaskbarRect(nullptr, nullptr));
+    PROP_ASSERT(!IsTargetTaskbarRect(L"backgroundFill", L"Windows.UI.Xaml.Shapes.Rectangle"));
+    PROP_ASSERT(!IsTargetTaskbarRect(L"Backgroundfill", L"Windows.UI.Xaml.Shapes.Rectangle"));
+    PROP_ASSERT(!IsTargetTaskbarRect(L"BackgroundFill", L"Windows.UI.Xaml.Shapes.rectangle"));
+    PROP_ASSERT(!IsTargetTaskbarRect(L"BackgroundStroke2", L"Windows.UI.Xaml.Shapes.Rectangle"));
+    PROP_ASSERT(!IsTargetTaskbarRect(L"BackgroundFillExtra", L"Windows.UI.Xaml.Shapes.Rectangle"));
 }
 
 static void TestFormatPrefixUIntW()
@@ -254,6 +264,15 @@ static void TestFormatPrefixUIntW()
     // Prefix alone overflows capacity
     PROP_ASSERT(!FormatPrefixUIntW(tooSmall, 3, L"abcd", 1));
     PROP_ASSERT(tooSmall[0] == L'\0');
+
+    // Empty prefix boundary & cap=1
+    wchar_t tiny[2];
+    PROP_ASSERT(FormatPrefixUIntW(tiny, 2, L"", 0));
+    PROP_ASSERT(wcscmp(tiny, L"0") == 0);
+    PROP_ASSERT(!FormatPrefixUIntW(tiny, 1, L"", 0));
+    PROP_ASSERT(tiny[0] == L'\0');
+    PROP_ASSERT(!FormatPrefixUIntW(tiny, 1, L"A", 0));
+    PROP_ASSERT(tiny[0] == L'\0');
 
     // Invalid args
     PROP_ASSERT(!FormatPrefixUIntW(nullptr, 10, L"a", 1));
@@ -322,6 +341,29 @@ static void TestApplyClearFuzz()
         PROP_ASSERT(!ApplyClearToRectangle(&neither, 52, op3, fl3));
     }
 
+    // CreateInstance failure and transient SetProperty failure recovery
+    {
+        FakeTreeService createFailSvc;
+        createFailSvc.failCreate = true;
+        std::atomic<unsigned int> op(createFailSvc.activeOpacityIdx);
+        std::atomic<unsigned int> fl(createFailSvc.activeFillIdx);
+        PROP_ASSERT(!ApplyClearToRectangle(&createFailSvc, 60, op, fl));
+        PROP_ASSERT(createFailSvc.getChainCalls == 1);
+        PROP_ASSERT(createFailSvc.setOpacityCalls == 0);
+        PROP_ASSERT(createFailSvc.setFillCalls == 0);
+        PROP_ASSERT(op.load() == createFailSvc.activeOpacityIdx);
+        PROP_ASSERT(fl.load() == createFailSvc.activeFillIdx);
+
+        FakeTreeService setOnceFailSvc;
+        setOnceFailSvc.failSetOnce = true;
+        std::atomic<unsigned int> op2(setOnceFailSvc.activeOpacityIdx);
+        std::atomic<unsigned int> fl2(setOnceFailSvc.activeFillIdx);
+        PROP_ASSERT(ApplyClearToRectangle(&setOnceFailSvc, 61, op2, fl2));
+        PROP_ASSERT(setOnceFailSvc.getChainCalls == 1);
+        PROP_ASSERT(setOnceFailSvc.setOpacityCalls == 1);
+        PROP_ASSERT(setOnceFailSvc.setFillCalls == 2);
+    }
+
     // Null & failure safety
     FakeTreeService failSvc;
     failSvc.failGetChain = true;
@@ -354,28 +396,46 @@ static void TestComNullAndLifetimeInvariants()
     PROP_ASSERT(g_refCount.load() == 0);
     PROP_ASSERT(DllCanUnloadNow() == S_OK);
     PROP_ASSERT(DllGetClassObject(CLSID_TaskbarTAPSite, IID_IClassFactory, nullptr) == E_POINTER);
+    IUnknown* outObj = nullptr;
+    PROP_ASSERT(DllGetClassObject(IID_IUnknown, IID_IClassFactory, reinterpret_cast<void**>(&outObj)) == CLASS_E_CLASSNOTAVAILABLE);
+    PROP_ASSERT(outObj == nullptr);
+    PROP_ASSERT(g_refCount.load() == 0);
 
     IClassFactory* factory = nullptr;
     PROP_ASSERT(DllGetClassObject(CLSID_TaskbarTAPSite, IID_IClassFactory, reinterpret_cast<void**>(&factory)) == S_OK);
     PROP_ASSERT(factory != nullptr);
     PROP_ASSERT(DllCanUnloadNow() == S_FALSE);
     PROP_ASSERT(factory->QueryInterface(IID_IUnknown, nullptr) == E_POINTER);
+    PROP_ASSERT(factory->QueryInterface(IID_IObjectWithSite, reinterpret_cast<void**>(&outObj)) == E_NOINTERFACE);
+    PROP_ASSERT(outObj == nullptr);
     PROP_ASSERT(factory->CreateInstance(nullptr, IID_IUnknown, nullptr) == E_POINTER);
 
     IUnknown* dummyOuter = reinterpret_cast<IUnknown*>(factory);
-    IUnknown* outObj = nullptr;
     PROP_ASSERT(factory->CreateInstance(dummyOuter, IID_IUnknown, reinterpret_cast<void**>(&outObj)) == CLASS_E_NOAGGREGATION);
 
     IObjectWithSite* site = nullptr;
     PROP_ASSERT(factory->CreateInstance(nullptr, IID_IObjectWithSite, reinterpret_cast<void**>(&site)) == S_OK);
     PROP_ASSERT(site != nullptr);
     PROP_ASSERT(site->QueryInterface(IID_IUnknown, nullptr) == E_POINTER);
+    PROP_ASSERT(site->QueryInterface(IID_IClassFactory, reinterpret_cast<void**>(&outObj)) == E_NOINTERFACE);
+    PROP_ASSERT(outObj == nullptr);
     PROP_ASSERT(site->GetSite(IID_IUnknown, nullptr) == E_POINTER);
     PROP_ASSERT(site->GetSite(IID_IUnknown, reinterpret_cast<void**>(&outObj)) == E_FAIL);
     PROP_ASSERT(site->SetSite(nullptr) == S_OK);
 
     VisualTreeWatcher* watcher = new VisualTreeWatcher(nullptr);
     PROP_ASSERT(watcher->QueryInterface(IID_IUnknown, nullptr) == E_POINTER);
+    PROP_ASSERT(watcher->QueryInterface(IID_IClassFactory, reinterpret_cast<void**>(&outObj)) == E_NOINTERFACE);
+    PROP_ASSERT(outObj == nullptr);
+    IVisualTreeServiceCallback* cb1 = nullptr;
+    IVisualTreeServiceCallback2* cb2 = nullptr;
+    PROP_ASSERT(watcher->QueryInterface(__uuidof(IVisualTreeServiceCallback), reinterpret_cast<void**>(&cb1)) == S_OK);
+    PROP_ASSERT(cb1 != nullptr);
+    PROP_ASSERT(watcher->QueryInterface(__uuidof(IVisualTreeServiceCallback2), reinterpret_cast<void**>(&cb2)) == S_OK);
+    PROP_ASSERT(cb2 != nullptr);
+    PROP_ASSERT(watcher->OnElementStateChanged(1, static_cast<VisualElementState>(0), nullptr) == S_OK);
+    cb2->Release();
+    cb1->Release();
     watcher->Release();
 
     site->Release();
@@ -487,6 +547,136 @@ static void TestInjectCoreProperties()
     PROP_ASSERT(!IsSameProcessCreationTime(123u, 456u, 124u, 456u));
     PROP_ASSERT(!IsSameProcessCreationTime(123u, 456u, 123u, 457u));
     PROP_ASSERT(!IsSameProcessCreationTime(0u, 0u, 0u, 0u));
+    PROP_ASSERT(!IsSameProcessCreationTime(0u, 0u, 1u, 0u));
+    PROP_ASSERT(!IsSameProcessCreationTime(1u, 0u, 0u, 0u));
+    PROP_ASSERT(IsSameProcessCreationTime(0u, 1u, 0u, 1u));
+    PROP_ASSERT(IsSameProcessCreationTime(1u, 0u, 1u, 0u));
+    PROP_ASSERT(IsSameProcessCreationTime(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX));
+
+    // Additional InjectCore string/path/clamp/rotation/retry edge cases
+    PROP_ASSERT(AsciiToLowerW(L'A') == L'a');
+    PROP_ASSERT(AsciiToLowerW(L'Z') == L'z');
+    PROP_ASSERT(AsciiToLowerW(L'@') == L'@');
+    PROP_ASSERT(AsciiToLowerW(L'[') == L'[');
+    PROP_ASSERT(AsciiToLowerW(L'9') == L'9');
+    PROP_ASSERT(AsciiToLowerW(L'\u00C9') == L'\u00C9');
+    PROP_ASSERT(EqualsIgnoreCaseW(L"", L""));
+    PROP_ASSERT(!EqualsIgnoreCaseW(L"a", L"ab"));
+    PROP_ASSERT(!EqualsIgnoreCaseW(L"\u00E9", L"\u00C9"));
+
+    PROP_ASSERT(StripExtendedPrefix(L"\\\\?\\C:\\dir\\a.dll") == L"C:\\dir\\a.dll");
+    PROP_ASSERT(StripExtendedPrefix(L"\\\\?\\UNC\\srv\\share\\a.dll") == L"\\\\srv\\share\\a.dll");
+    PROP_ASSERT(StripExtendedPrefix(L"\\\\?\\unc\\srv\\share\\a.dll") == L"\\\\srv\\share\\a.dll");
+    PROP_ASSERT(StripExtendedPrefix(L"\\\\?") == L"\\\\?");
+    PROP_ASSERT(StripExtendedPrefix(L"\\\\srv\\share") == L"\\\\srv\\share");
+
+    PROP_ASSERT(TrimTrailingSlashesW(L"C:\\") == L"C:\\");
+    PROP_ASSERT(TrimTrailingSlashesW(L"C:\\\\") == L"C:\\");
+    PROP_ASSERT(TrimTrailingSlashesW(L"C:\\dir\\/") == L"C:\\dir");
+    PROP_ASSERT(TrimTrailingSlashesW(L"/") == L"/");
+    PROP_ASSERT(TrimTrailingSlashesW(L"").empty());
+
+    PROP_ASSERT(ExtractLeafNameW(nullptr) == nullptr);
+    PROP_ASSERT(std::wcscmp(ExtractLeafNameW(L""), L"") == 0);
+    PROP_ASSERT(std::wcscmp(ExtractLeafNameW(L"TaskbarClear.dll"), L"TaskbarClear.dll") == 0);
+    PROP_ASSERT(std::wcscmp(ExtractLeafNameW(L"C:/a/b/TaskbarClear.dll"), L"TaskbarClear.dll") == 0);
+    PROP_ASSERT(std::wcscmp(ExtractLeafNameW(L"C:\\a\\b\\"), L"") == 0);
+
+    PROP_ASSERT(!IsTaskbarClearModulePath(L""));
+    PROP_ASSERT(IsTaskbarClearModulePath(L"TaskbarClear.dll"));
+    PROP_ASSERT(IsTaskbarClearModulePath(L"C:/a/b/TASKBARCLEAR.DLL"));
+    PROP_ASSERT(!IsTaskbarClearModulePath(L"C:\\a\\TaskbarClear.dll\\"));
+    PROP_ASSERT(!IsTaskbarClearModulePath(L"C:\\a\\FakeTaskbarClear.dll"));
+    PROP_ASSERT(!IsTaskbarClearModulePath(L"C:\\a\\TaskbarClear.dll.bak"));
+
+    PROP_ASSERT(ValidateTrustedDllPath(L"\\\\?\\UNC\\srv\\share\\bin", L"\\\\?\\unc\\srv\\share\\bin\\TaskbarClear.dll", true));
+    PROP_ASSERT(ValidateTrustedDllPath(L"C:\\", L"C:\\TaskbarClear.dll", true));
+    PROP_ASSERT(ValidateTrustedDllPath(L"C:/repo/bin", L"C:/repo/bin/TaskbarClear.dll", true));
+    PROP_ASSERT(!ValidateTrustedDllPath(L"C:\\repo\\bin", L"C:\\repo\\bin\\sub\\TaskbarClear.dll", true));
+    PROP_ASSERT(!ValidateTrustedDllPath(L"C:\\repo\\bin", L"C:\\repo\\TaskbarClear.dll", true));
+    PROP_ASSERT(!ValidateTrustedDllPath(L"C:\\repo\\bin", L"TaskbarClear.dll", true));
+    PROP_ASSERT(!ValidateTrustedDllPath(L"C:\\repo\\bin", L"C:\\repo\\bin\\", true));
+    PROP_ASSERT(!ValidateTrustedDllPath(L"", L"C:\\repo\\bin\\TaskbarClear.dll", true));
+    PROP_ASSERT(!ValidateTrustedDllPath(L"C:\\repo\\bin", L"", true));
+
+    PROP_ASSERT(IsTrustedExplorerImagePath(L"C:\\explorer.exe", L"C:\\"));
+    PROP_ASSERT(IsTrustedExplorerImagePath(L"C:\\Windows\\explorer.exe", L"\\\\?\\C:\\Windows\\"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"C:\\Windows\\explorer.exe.bak", L"C:\\Windows"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"explorer.exe", L"\\\\?\\"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"\\\\?\\UNC\\host\\share\\explorer.exe", L"C:\\Windows"));
+
+    PROP_ASSERT(ClampRetryAttempts(INT_MIN) == 1);
+    PROP_ASSERT(ClampRetryAttempts(20) == 20);
+    PROP_ASSERT(ClampRetryAttempts(21) == 20);
+    PROP_ASSERT(ClampRetryAttempts(INT_MAX) == 20);
+    PROP_ASSERT(ClampRetryDelaySec(INT_MIN) == 0);
+    PROP_ASSERT(ClampRetryDelaySec(-1) == 0);
+    PROP_ASSERT(ClampRetryDelaySec(0) == 0);
+    PROP_ASSERT(ClampRetryDelaySec(300) == 300);
+    PROP_ASSERT(ClampRetryDelaySec(301) == 300);
+    PROP_ASSERT(ClampRetryDelaySec(INT_MAX) == 300);
+
+    PROP_ASSERT(!ShouldTruncateOversizedLog(0ULL, 1ULL));
+    PROP_ASSERT(ShouldTruncateOversizedLog(0ULL, 0ULL));
+    PROP_ASSERT(ShouldTruncateOversizedLog(1ULL, 1ULL));
+    PROP_ASSERT(ShouldTruncateOversizedLog(UINT64_MAX));
+
+    PROP_ASSERT(ComputeBackoffDelayMs(-100) == 50u);
+    PROP_ASSERT(ComputeBackoffDelayMs(-1) == 50u);
+    PROP_ASSERT(ComputeBackoffDelayMs(0) == 50u);
+    PROP_ASSERT(ComputeBackoffDelayMs(1) == 100u);
+    PROP_ASSERT(ComputeBackoffDelayMs(2) == 200u);
+    PROP_ASSERT(ComputeBackoffDelayMs(3) == 400u);
+    PROP_ASSERT(ComputeBackoffDelayMs(4) == 500u);
+    PROP_ASSERT(ComputeBackoffDelayMs(INT_MAX) == 500u);
+
+    PROP_ASSERT(RotateLogContent("short\n", 64, 5) == "short\n");
+    PROP_ASSERT(RotateLogContent("exact", 5, 1) == "exact");
+    PROP_ASSERT(RotateLogContent("0123456789", 4, 0).empty());
+    PROP_ASSERT(RotateLogContent("0123456789", 0, 5).empty());
+    PROP_ASSERT(RotateLogContent("abcdefghij", 4, 5) == "ghij");
+    {
+        std::string noTrailing = "old-1\nold-2\nkeep-1\nkeep-2";
+        std::string res = RotateLogContent(noTrailing, 13, 2);
+        PROP_ASSERT(res.size() <= 13);
+        PROP_ASSERT(res == "keep-1\nkeep-2");
+    }
+
+    {
+        int calls = 0;
+        int sleeps = 0;
+        int rc = RunRetryLoop(
+            0,
+            -5,
+            [&](int attempt) -> int {
+                PROP_ASSERT(attempt == 1);
+                ++calls;
+                return 7;
+            },
+            [&](int) { ++sleeps; });
+        PROP_ASSERT(calls == 1 && sleeps == 0 && rc == 7);
+
+        int seenDelay = -1;
+        calls = 0;
+        sleeps = 0;
+        rc = RunRetryLoop(
+            2,
+            -5,
+            [&](int attempt) -> int {
+                ++calls;
+                return (attempt == 1) ? 3 : 0;
+            },
+            [&](int d) {
+                seenDelay = d;
+                ++sleeps;
+            });
+        PROP_ASSERT(calls == 2 && sleeps == 1 && seenDelay == 0 && rc == 0);
+    }
+
+    PROP_ASSERT(ResolveEffectiveMachine(kMachineUnknown, kMachineAmd64) == kMachineAmd64);
+    PROP_ASSERT(ResolveEffectiveMachine(kMachineI386, kMachineAmd64) == kMachineI386);
+    PROP_ASSERT(IsCompatibleTargetArchitecture(kMachineUnknown, kMachineArm64, kMachineUnknown, kMachineArm64, kMachineArm64));
+    PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineUnknown, kMachineUnknown, kMachineUnknown, kMachineUnknown));
 }
 
 struct MockVisualTreeService3 final : public IVisualTreeService3 {
@@ -760,9 +950,23 @@ static void TestSiteLifecycleAndConcurrency()
     PROP_ASSERT(!ShouldContinueIxdeRetries(60, 0, 1000ULL));
     PROP_ASSERT(!ShouldContinueIxdeRetries(2, 2, 1000ULL));
     PROP_ASSERT(!ShouldContinueIxdeRetries(1, 0, 90000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(0, 0, 0, 0, 2, 90000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(0, 0, 0, 60, 0, 90000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(0, 0, 0, 60, 2, 0ULL));
+    PROP_ASSERT(ShouldContinueIxdeRetries(2, 2, 1000ULL, 60, 3, 90000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(2, 3, 1000ULL, 60, 3, 90000ULL));
+    PROP_ASSERT(!ShouldContinueIxdeRetries(0, 0, UINT64_MAX));
 
     // 7. TaskbarClearStatus telemetry transitions & stage helpers
     {
+        static_assert(kTaskbarClearStatusVersion == 2u, "Unexpected status version");
+        PROP_ASSERT(StageFailed < StageInit);
+        PROP_ASSERT(StageInit < StageLoadWux);
+        PROP_ASSERT(StageLoadWux < StageIxde);
+        PROP_ASSERT(StageIxde < StageSetSite);
+        PROP_ASSERT(StageSetSite < StageAdvise);
+        PROP_ASSERT(StageAdvise < StageApplied);
+
         PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageFailed), "failed") == 0);
         PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageInit), "init") == 0);
         PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageLoadWux), "load-wux") == 0);
@@ -771,8 +975,13 @@ static void TestSiteLifecycleAndConcurrency()
         PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageAdvise), "advise-ok") == 0);
         PROP_ASSERT(std::strcmp(TaskbarClearStageName(StageApplied), "applied") == 0);
         PROP_ASSERT(std::strcmp(TaskbarClearStageName(99), "unknown") == 0);
+        PROP_ASSERT(std::strcmp(TaskbarClearStageName(INT_MIN), "unknown") == 0);
 
+        PROP_ASSERT(!IsTapActiveStage(INT_MIN));
         PROP_ASSERT(!IsTapActiveStage(StageFailed));
+        PROP_ASSERT(!IsTapActiveStage(StageInit));
+        PROP_ASSERT(!IsTapActiveStage(StageLoadWux));
+        PROP_ASSERT(!IsTapActiveStage(StageIxde));
         PROP_ASSERT(!IsTapActiveStage(StageSetSite));
         PROP_ASSERT(IsTapActiveStage(StageAdvise));
         PROP_ASSERT(IsTapActiveStage(StageApplied));
@@ -797,6 +1006,13 @@ static void TestSiteLifecycleAndConcurrency()
         PROP_ASSERT(siteObj != nullptr);
         PROP_ASSERT(siteObj->SetSite(static_cast<IVisualTreeService3*>(&mock)) == S_OK);
         PROP_ASSERT(status.siteCalls == 1);
+
+        // GetSite returns active site with proper AddRef/Release symmetry
+        IUnknown* gotSite = nullptr;
+        PROP_ASSERT(siteObj->GetSite(IID_IUnknown, reinterpret_cast<void**>(&gotSite)) == S_OK);
+        PROP_ASSERT(gotSite != nullptr);
+        gotSite->Release();
+
         PROP_ASSERT(WaitForSingleObject(mock.onAdviseEntered, 5000) == WAIT_OBJECT_0);
         // factory (+1) + siteObj (+1) + watcher (+1) once AdviseVisualTreeThreadProc exits
         PROP_ASSERT(WaitForGlobalRefCount(3, 5000));
@@ -818,6 +1034,12 @@ static void TestSiteLifecycleAndConcurrency()
         target.Name = const_cast<BSTR>(L"BackgroundFill");
         target.Type = const_cast<BSTR>(L"Windows.UI.Xaml.Shapes.Rectangle");
         target.Handle = 11;
+        // Remove mutations must be ignored even for matching elements
+        PROP_ASSERT(watcher->OnVisualTreeChange(ParentChildRelation{}, target, Remove) == S_OK);
+        PROP_ASSERT(status.totalElements == 1);
+        PROP_ASSERT(status.matchedRects == 0);
+        PROP_ASSERT(status.appliedRects == 0);
+
         PROP_ASSERT(watcher->OnVisualTreeChange(ParentChildRelation{}, target, Add) == S_OK);
         PROP_ASSERT(status.totalElements == 2);
         PROP_ASSERT(status.matchedRects == 1);
@@ -830,12 +1052,46 @@ static void TestSiteLifecycleAndConcurrency()
 
         watcher->Release();
         PROP_ASSERT(siteObj->SetSite(nullptr) == S_OK);
+        PROP_ASSERT(siteObj->GetSite(IID_IUnknown, reinterpret_cast<void**>(&gotSite)) == E_FAIL);
+        PROP_ASSERT(gotSite == nullptr);
         siteObj->Release();
         factory->Release();
         PROP_ASSERT(WaitForSingleObject(mock.onUnadviseDone, 5000) == WAIT_OBJECT_0);
         PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
         CloseHandle(mock.onAdviseEntered);
         CloseHandle(mock.onUnadviseDone);
+
+        // SetSite with an IUnknown that does not expose IVisualTreeService3 fails cleanly
+        struct NonServiceSite final : public IUnknown {
+            std::atomic<long> m_refCount{1};
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+            {
+                if (!ppv) return E_POINTER;
+                if (riid == IID_IUnknown) {
+                    *ppv = static_cast<IUnknown*>(this);
+                    AddRef();
+                    return S_OK;
+                }
+                *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+            ULONG STDMETHODCALLTYPE AddRef() override
+            {
+                return static_cast<ULONG>(m_refCount.fetch_add(1, std::memory_order_relaxed) + 1);
+            }
+            ULONG STDMETHODCALLTYPE Release() override
+            {
+                return static_cast<ULONG>(m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1);
+            }
+        };
+        NonServiceSite badSite;
+        auto* siteForBad = new TaskbarTAPSite();
+        PROP_ASSERT(siteForBad->SetSite(&badSite) == E_NOINTERFACE);
+        PROP_ASSERT(status.lastHr == E_NOINTERFACE);
+        PROP_ASSERT(status.stage == StageFailed);
+        PROP_ASSERT(badSite.m_refCount.load(std::memory_order_acquire) == 1);
+        siteForBad->Release();
+        PROP_ASSERT(g_refCount.load(std::memory_order_acquire) == 0);
 
         // Advise failure propagates HRESULT & StageFailed
         MockVisualTreeService3 failMock;
