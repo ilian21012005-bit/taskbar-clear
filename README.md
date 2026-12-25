@@ -1,5 +1,7 @@
 # TaskbarClear
 
+**FR** | [EN](README.en.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Build](https://github.com/ilian21012005-bit/taskbar-clear/actions/workflows/build.yml/badge.svg)](https://github.com/ilian21012005-bit/taskbar-clear/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/ilian21012005-bit/taskbar-clear?label=release)](https://github.com/ilian21012005-bit/taskbar-clear/releases/latest)
@@ -153,7 +155,8 @@ Prerequis : **VS 2022 Build Tools** (C++ + Windows SDK).
 
 - TAP / injection : derive de [w11-theming-suite](https://github.com/decarvalhoe/w11-theming-suite) (MIT)
 - Inspiration fiabilite TAP : [TranslucentTB](https://github.com/TranslucentTB/TranslucentTB) (ExplorerTAP)
+- Attributions tierces : [NOTICE.md](NOTICE.md) · [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## Licence
 
-MIT — voir [LICENSE](LICENSE).
+MIT — voir [LICENSE](LICENSE) et [NOTICE.md](NOTICE.md).

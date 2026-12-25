@@ -93,3 +93,56 @@ jobs:
             if (-not (Test-Path $f)) { throw "Missing $f" }
           }
           .\scripts\verify-checksums.ps1
+
+      - name: Compare CI binary checksums with committed bin/CHECKSUMS.sha256 (non-blocking)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'native\obj\ci\dist'
+          $manifestPath = Join-Path $env:GITHUB_WORKSPACE 'bin\CHECKSUMS.sha256'
+          $expected = @{}
+          foreach ($line in (Get-Content -LiteralPath $manifestPath)) {
+            $trimmed = $line.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith('#')) { continue }
+            if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+              $expected[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+            }
+          }
+
+          $rows = New-Object System.Collections.Generic.List[string]
+          $mismatches = 0
+          foreach ($name in @('inject-once.exe', 'TaskbarClear.dll')) {
+            $ciFile = Join-Path $dist $name
+            $ciHash = if (Test-Path -LiteralPath $ciFile) {
+              (Get-FileHash -LiteralPath $ciFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            } else {
+              'MISSING'
+            }
+            $refHash = if ($expected.ContainsKey($name)) { $expected[$name] } else { 'MISSING' }
+            $match = ($ciHash -eq $refHash -and $ciHash -ne 'MISSING')
+            $status = if ($match) { 'Match' } else { 'Differs' }
+            if (-not $match) { $mismatches++ }
+            $rows.Add("| ``$name`` | ``$refHash`` | ``$ciHash`` | $status |")
+          }
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $summary = @(
+              '### CI vs Committed Binary SHA-256 Parity (non-blocking)'
+              ''
+              '| Binary | `bin/CHECKSUMS.sha256` | CI build | Status |'
+              '|--------|------------------------|----------|--------|'
+            ) + $rows
+            if ($mismatches -gt 0) {
+              $summary += @(
+                ''
+                '> Note: differences are expected when the MSVC / Windows SDK version on the runner differs from the release build environment.'
+              )
+            }
+            $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          }
+
+          if ($mismatches -eq 0) {
+            Write-Host '::notice title=Binary parity::CI-compiled binaries match bin/CHECKSUMS.sha256.'
+          } else {
+            Write-Host "::warning title=Binary parity::$mismatches binary checksum(s) differ between CI build and bin/CHECKSUMS.sha256 (non-blocking; runner MSVC version may differ)."
+          }
