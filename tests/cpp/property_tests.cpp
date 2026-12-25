@@ -458,6 +458,35 @@ static void TestInjectCoreProperties()
     PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineAmd64, kMachineArm64, kMachineUnknown, kMachineArm64));
     PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineI386, kMachineAmd64, kMachineUnknown, kMachineAmd64));
     PROP_ASSERT(!IsCompatibleTargetArchitecture(kMachineUnknown, kMachineArm64, kMachineUnknown, kMachineArm64));
+
+    // Trusted Explorer image path validation (anti-PID-reuse / Shell_TrayWnd spoofing)
+    PROP_ASSERT(IsTrustedExplorerImagePath(L"C:\\Windows\\explorer.exe", L"C:\\Windows"));
+    PROP_ASSERT(IsTrustedExplorerImagePath(L"\\\\?\\C:\\WINDOWS\\EXPLORER.EXE", L"\\\\?\\C:\\Windows\\"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"C:\\Windows\\System32\\explorer.exe", L"C:\\Windows"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"C:\\Windows-evil\\explorer.exe", L"C:\\Windows"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"C:\\Temp\\explorer.exe", L"C:\\Windows"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"C:\\Windows\\notepad.exe", L"C:\\Windows"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"", L"C:\\Windows"));
+    PROP_ASSERT(!IsTrustedExplorerImagePath(L"C:\\Windows\\explorer.exe", L""));
+
+    // CLI retry argument clamping & oversized log truncation guard
+    PROP_ASSERT(ClampRetryAttempts(-5) == 1);
+    PROP_ASSERT(ClampRetryAttempts(0) == 1);
+    PROP_ASSERT(ClampRetryAttempts(3) == 3);
+    PROP_ASSERT(ClampRetryAttempts(99999) == 20);
+    PROP_ASSERT(ClampRetryDelaySec(-10) == 0);
+    PROP_ASSERT(ClampRetryDelaySec(12) == 12);
+    PROP_ASSERT(ClampRetryDelaySec(999999) == 300);
+    PROP_ASSERT(!ShouldTruncateOversizedLog(65536ULL));
+    PROP_ASSERT(!ShouldTruncateOversizedLog(4194303ULL));
+    PROP_ASSERT(ShouldTruncateOversizedLog(4194304ULL));
+    PROP_ASSERT(ShouldTruncateOversizedLog(10000000ULL));
+
+    // Process creation time identity guard (anti-PID-reuse between inspection and retry)
+    PROP_ASSERT(IsSameProcessCreationTime(123u, 456u, 123u, 456u));
+    PROP_ASSERT(!IsSameProcessCreationTime(123u, 456u, 124u, 456u));
+    PROP_ASSERT(!IsSameProcessCreationTime(123u, 456u, 123u, 457u));
+    PROP_ASSERT(!IsSameProcessCreationTime(0u, 0u, 0u, 0u));
 }
 
 struct MockVisualTreeService3 final : public IVisualTreeService3 {

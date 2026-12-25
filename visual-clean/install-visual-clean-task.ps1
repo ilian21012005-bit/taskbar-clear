@@ -41,6 +41,7 @@ Register-ScheduledTask `
     -Principal $principal `
     -Settings $settings `
     -Description 'Desactive animations et effets visuels superflus (registre HKCU, one-shot au logon).' `
+    -Force `
     | Out-Null
 
 Write-Host "Tache installee : $taskName (logon +5s, RunLevel Limited)"

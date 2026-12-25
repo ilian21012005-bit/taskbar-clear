@@ -4,6 +4,20 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `inject-once.exe` : verification stricte de l'image cible `%SystemRoot%\explorer.exe` via `QueryFullProcessImageNameW` + `IsTrustedExplorerImagePath` avant toute injection ou relance distante (protege contre reutilisation de PID et spoofing `Shell_TrayWnd`), rejet des reparse points/symlinks sur le dossier et fichier de log, et bornage des arguments `--attempts` (`1..20`) / `--delay-sec` (`0..300`)
+- `add-defender-exclusion.ps1` : echappement et guillemets explicites autour du chemin de script sous elevation UAC (`-Verb RunAs`)
+- `visual-clean/visual-clean-core.ps1` : liste blanche stricte dans `Invoke-VisualCleanRestore` (bloque toute cle ou type registre hors `Get-VisualCleanRegistrySpec`)
+- `scripts/lib.ps1` : rejet des entrees dupliquees dans `CHECKSUMS.sha256`
+
+### Fixed
+
+- `TaskbarClear.dll` : refus de lancer `IxdeWorkerProc` si `GetModuleHandleExW` echoue a epingler `Windows.UI.Xaml.dll` (evite UAF potentiel sur timeout), publication atomique de `status->version`, conservation du vrai code `GetLastError()` sur `GetModuleFileNameW`, et verification de retour `wcscat_s` en build Debug
+- `inject-once.exe` : troncature effective des journaux surdimensionnes (`>= 4 Mio`), respect strict de l'acquisition du mutex `Local\TaskbarClear_LogMutex` avant rotation, et tampon `modulePath` etendu a 1024 caracteres
+- `.github/workflows/release.yml` & `scripts/release-github.ps1` : release GitHub idempotente (`gh release upload --clobber` si deja existante), suppression de l'interpolation directe `${{ env.ZIP }}` dans `pwsh` au profit de `$env:ZIP`, et verification explicite de `$LASTEXITCODE`
+- `visual-clean/install-visual-clean-task.ps1` : ajout de `-Force` sur `Register-ScheduledTask`
+
 ## [1.4.1] - 2026-12-16
 
 ### Added
@@ -117,7 +131,9 @@ Format base sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - inject-once.exe (injection one-shot Explorer)
 - Tache planifiee TransparentTaskbar-Once
 
-[Unreleased]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.4.0...v1.4.1
+[1.4.0]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/ilian21012005-bit/taskbar-clear/compare/v1.2.0...v1.2.1

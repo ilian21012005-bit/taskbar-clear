@@ -12,7 +12,8 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) {
     Write-Host 'Elevation admin requise pour l exclusion Defender...'
     $self = $MyInvocation.MyCommand.Path
-    $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $self) -Wait -PassThru
+    $quotedSelf = '"' + ($self -replace '"', '\"') + '"'
+    $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $quotedSelf) -Wait -PassThru
     exit $proc.ExitCode
 }
 

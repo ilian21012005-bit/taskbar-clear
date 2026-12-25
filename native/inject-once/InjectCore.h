@@ -108,6 +108,65 @@ inline bool ValidateTrustedDllPath(
     return EqualsIgnoreCaseW(exeDir, dllDir);
 }
 
+inline bool IsTrustedExplorerImagePath(
+    const std::wstring& canonicalImagePath,
+    const std::wstring& canonicalWindowsDir)
+{
+    if (canonicalImagePath.empty() || canonicalWindowsDir.empty()) {
+        return false;
+    }
+
+    std::wstring winDir = TrimTrailingSlashesW(StripExtendedPrefix(canonicalWindowsDir));
+    std::wstring imgPath = StripExtendedPrefix(canonicalImagePath);
+    if (winDir.empty() || imgPath.empty()) {
+        return false;
+    }
+
+    std::wstring expected = (winDir.back() == L'\\')
+        ? (winDir + L"explorer.exe")
+        : (winDir + L"\\explorer.exe");
+    return EqualsIgnoreCaseW(imgPath, expected);
+}
+
+inline int ClampRetryAttempts(int attempts)
+{
+    if (attempts < 1) {
+        return 1;
+    }
+    if (attempts > 20) {
+        return 20;
+    }
+    return attempts;
+}
+
+inline int ClampRetryDelaySec(int delaySec)
+{
+    if (delaySec < 0) {
+        return 0;
+    }
+    if (delaySec > 300) {
+        return 300;
+    }
+    return delaySec;
+}
+
+inline bool ShouldTruncateOversizedLog(uint64_t fileSize, uint64_t maxRotateReadBytes = 4194304ULL)
+{
+    return fileSize >= maxRotateReadBytes;
+}
+
+inline bool IsSameProcessCreationTime(
+    uint32_t lowA,
+    uint32_t highA,
+    uint32_t lowB,
+    uint32_t highB)
+{
+    if ((lowA == 0u && highA == 0u) || (lowB == 0u && highB == 0u)) {
+        return false;
+    }
+    return lowA == lowB && highA == highB;
+}
+
 inline uint32_t ComputeBackoffDelayMs(int attempt)
 {
     if (attempt <= 0) {

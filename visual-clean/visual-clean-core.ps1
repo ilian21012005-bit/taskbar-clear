@@ -232,20 +232,47 @@ function Invoke-VisualCleanRestore {
     if (-not $RegOps) { $RegOps = New-DefaultVisualRegOps }
 
     $backup = Get-Content -LiteralPath $BackupPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $restored = 0
-    $removed = 0
+    $allowedSpecs = @{}
+    foreach ($spec in (Get-VisualCleanRegistrySpec)) {
+        $allowedSpecs["$($spec.Path)|$($spec.Name)"] = $spec.Type
+    }
 
+    # Passe 1 (sans effet de bord) : valider toutes les entrees et deserialiser les valeurs avant toute mutation.
+    $plannedOps = New-Object System.Collections.Generic.List[hashtable]
     foreach ($entry in @($backup.Values)) {
+        $entryPath = [string]$entry.Path
+        $entryName = [string]$entry.Name
+        $entryKey = "$entryPath|$entryName"
+        if (-not $allowedSpecs.ContainsKey($entryKey)) {
+            throw "Entree registre non autorisee dans la sauvegarde : $entryPath ($entryName)"
+        }
+        $expectedType = $allowedSpecs[$entryKey]
+        if ([string]$entry.Type -ne $expectedType) {
+            throw "Type registre inattendu dans la sauvegarde pour $entryPath ($entryName) : $($entry.Type)"
+        }
+
         $hasExists = ($null -ne $entry.PSObject.Properties['Exists'])
         $exists = if ($hasExists) { [bool]$entry.Exists } else { ($null -ne $entry.Value) }
 
         if (-not $exists -or $null -eq $entry.Value) {
-            & $RegOps.Remove $entry.Path $entry.Name
+            $plannedOps.Add(@{ Action = 'Remove'; Path = $entryPath; Name = $entryName })
+        }
+        else {
+            $val = ConvertFrom-VisualBackupValue -Value $entry.Value -Type $expectedType
+            $plannedOps.Add(@{ Action = 'Write'; Path = $entryPath; Name = $entryName; Value = $val; Type = $expectedType })
+        }
+    }
+
+    # Passe 2 : appliquer les mutations validees.
+    $restored = 0
+    $removed = 0
+    foreach ($op in $plannedOps) {
+        if ($op.Action -eq 'Remove') {
+            & $RegOps.Remove $op.Path $op.Name
             $removed++
         }
         else {
-            $val = ConvertFrom-VisualBackupValue -Value $entry.Value -Type $entry.Type
-            & $RegOps.Write $entry.Path $entry.Name $val $entry.Type
+            & $RegOps.Write $op.Path $op.Name $op.Value $op.Type
             $restored++
         }
     }
