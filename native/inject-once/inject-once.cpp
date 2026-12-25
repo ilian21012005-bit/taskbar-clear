@@ -130,20 +130,30 @@ static bool VerifyTargetIsSystemExplorer(HANDLE hProcess, std::string& summary)
     std::wstring winDir(winDirBuf, winDirLen);
     std::wstring canonicalImage = GetCanonicalPath(imagePath, false);
     std::wstring canonicalWinDir = GetCanonicalPath(winDir, true);
-    const std::wstring& effectiveImage = canonicalImage.empty() ? imagePath : canonicalImage;
-    const std::wstring& effectiveWinDir = canonicalWinDir.empty() ? winDir : canonicalWinDir;
+    if (canonicalImage.empty() || canonicalWinDir.empty()) {
+        summary = "ERREUR: impossible de canoniser le chemin du processus cible";
+        return false;
+    }
 
-    if (!IsTrustedExplorerImagePath(effectiveImage, effectiveWinDir)) {
+    if (!IsTrustedExplorerImagePath(canonicalImage, canonicalWinDir)) {
         summary = "ERREUR: processus cible non autorise (attendu: %SystemRoot%\\explorer.exe)";
         return false;
     }
     return true;
 }
 
-static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std::wstring& outRemotePath)
+static bool FindLoadedTaskbarClearModule(
+    DWORD pid,
+    HMODULE& outRemoteBase,
+    std::wstring& outRemotePath,
+    FILETIME* outCreationTime = nullptr)
 {
     outRemoteBase = nullptr;
     outRemotePath.clear();
+    if (outCreationTime) {
+        outCreationTime->dwLowDateTime = 0;
+        outCreationTime->dwHighDateTime = 0;
+    }
 
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hProcess) {
@@ -152,6 +162,15 @@ static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std:
 
     std::string ignoredSummary;
     if (!VerifyTargetIsSystemExplorer(hProcess, ignoredSummary)) {
+        CloseHandle(hProcess);
+        return false;
+    }
+
+    FILETIME createTime{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    if (!GetProcessTimes(hProcess, &createTime, &exitTime, &kernelTime, &userTime)) {
         CloseHandle(hProcess);
         return false;
     }
@@ -179,6 +198,9 @@ static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std:
             IsTaskbarClearModulePath(modulePath)) {
             outRemoteBase = modules[i];
             outRemotePath = modulePath;
+            if (outCreationTime) {
+                *outCreationTime = createTime;
+            }
             CloseHandle(hProcess);
             return true;
         }
@@ -421,6 +443,7 @@ static bool TriggerRemoteRetry(
     DWORD pid,
     HMODULE remoteBase,
     const std::wstring& remotePath,
+    const FILETIME& expectedCreationTime,
     const std::wstring& dllPath,
     std::string& summary)
 {
@@ -466,6 +489,21 @@ static bool TriggerRemoteRetry(
 
     if (!VerifyTargetIsSystemExplorer(hProcess, summary)) {
         CloseHandle(hProcess);
+        return false;
+    }
+
+    FILETIME curCreate{};
+    FILETIME curExit{};
+    FILETIME curKernel{};
+    FILETIME curUser{};
+    if (!GetProcessTimes(hProcess, &curCreate, &curExit, &curKernel, &curUser) ||
+        !IsSameProcessCreationTime(
+            curCreate.dwLowDateTime,
+            curCreate.dwHighDateTime,
+            expectedCreationTime.dwLowDateTime,
+            expectedCreationTime.dwHighDateTime)) {
+        CloseHandle(hProcess);
+        summary = "ERREUR: processus explorer remplace entre inspection et relance (PID reutilise)";
         return false;
     }
 
@@ -532,10 +570,11 @@ static int RunSingleAttempt(const std::wstring& dllPath, std::string& summary)
 
     HMODULE remoteBase = nullptr;
     std::wstring remotePath;
-    bool hasModule = FindLoadedTaskbarClearModule(pid, remoteBase, remotePath);
+    FILETIME remoteCreationTime{};
+    bool hasModule = FindLoadedTaskbarClearModule(pid, remoteBase, remotePath, &remoteCreationTime);
     if (hasModule && hasStatus) {
         if (status.inProgress == 0) {
-            if (!TriggerRemoteRetry(pid, remoteBase, remotePath, dllPath, summary)) {
+            if (!TriggerRemoteRetry(pid, remoteBase, remotePath, remoteCreationTime, dllPath, summary)) {
                 return 2;
             }
         }
@@ -625,18 +664,6 @@ static void AppendLogonLine(const std::string& line)
         return;
     }
 
-    std::wstring dir = std::wstring(localAppData) + L"\\transparent-taskbar";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    DWORD dirAttrs = GetFileAttributesW(dir.c_str());
-    if (dirAttrs == INVALID_FILE_ATTRIBUTES || (dirAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return;
-    }
-    std::wstring logPath = dir + L"\\inject-at-logon.log";
-    DWORD logAttrs = GetFileAttributesW(logPath.c_str());
-    if (logAttrs != INVALID_FILE_ATTRIBUTES && (logAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return;
-    }
-
     SYSTEMTIME st{};
     GetLocalTime(&st);
     char entry[640];
@@ -651,84 +678,101 @@ static void AppendLogonLine(const std::string& line)
     }
 
     HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\TaskbarClear_LogMutex");
-    bool locked = false;
-    if (hMutex) {
-        DWORD w = WaitForSingleObject(hMutex, 1000);
-        locked = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
-        if (!locked) {
-            CloseHandle(hMutex);
-            return;
-        }
+    if (!hMutex) {
+        return;
+    }
+    DWORD waitRes = WaitForSingleObject(hMutex, 1000);
+    bool locked = (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED);
+    if (!locked) {
+        CloseHandle(hMutex);
+        return;
     }
 
-    std::string existing;
-    bool truncateOversized = false;
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &fad)) {
-        ULONGLONG fileSize = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        if (ShouldTruncateOversizedLog(fileSize)) {
-            truncateOversized = true;
-        } else if (fileSize > 65536ULL) {
-            HANDLE hRead = CreateFileW(
-                logPath.c_str(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (hRead != INVALID_HANDLE_VALUE) {
-                existing.resize(static_cast<size_t>(fileSize));
-                DWORD readBytes = 0;
-                if (ReadFile(hRead, &existing[0], static_cast<DWORD>(existing.size()), &readBytes, nullptr)) {
-                    existing.resize(readBytes);
-                } else {
-                    existing.clear();
-                }
-                CloseHandle(hRead);
-            }
+    struct MutexGuard {
+        HANDLE handle;
+        explicit MutexGuard(HANDLE h) : handle(h) {}
+        ~MutexGuard()
+        {
+            ReleaseMutex(handle);
+            CloseHandle(handle);
         }
+    } mutexGuard(hMutex);
+
+    std::wstring dir = std::wstring(localAppData) + L"\\transparent-taskbar";
+    CreateDirectoryW(dir.c_str(), nullptr);
+
+    // Verification du repertoire sur handle ouvert sans suivre les reparse points (evite TOCTOU).
+    HANDLE hDir = CreateFileW(
+        dir.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (hDir == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION dirInfo{};
+    BOOL gotDirInfo = GetFileInformationByHandle(hDir, &dirInfo);
+    CloseHandle(hDir);
+    if (!gotDirInfo ||
+        (dirInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (dirInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return;
     }
 
-    if (truncateOversized || !existing.empty()) {
-        std::string rotated = truncateOversized ? std::string() : RotateLogContent(existing, 65536, 100);
-        HANDLE hTrunc = CreateFileW(
-            logPath.c_str(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ,
-            nullptr,
-            CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (hTrunc != INVALID_HANDLE_VALUE) {
-            DWORD written = 0;
-            if (!rotated.empty()) {
-                WriteFile(hTrunc, rotated.data(), static_cast<DWORD>(rotated.size()), &written, nullptr);
-            }
-            CloseHandle(hTrunc);
-        }
-    }
-
-    HANDLE hAppend = CreateFileW(
+    std::wstring logPath = dir + L"\\inject-at-logon.log";
+    HANDLE hLog = CreateFileW(
         logPath.c_str(),
-        FILE_APPEND_DATA,
+        GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ,
         nullptr,
         OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr);
-    if (hAppend != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(hAppend, entry, static_cast<DWORD>(n), &written, nullptr);
-        CloseHandle(hAppend);
+    if (hLog == INVALID_HANDLE_VALUE) {
+        return;
     }
 
-    if (hMutex) {
-        if (locked) {
-            ReleaseMutex(hMutex);
-        }
-        CloseHandle(hMutex);
+    BY_HANDLE_FILE_INFORMATION logInfo{};
+    if (!GetFileInformationByHandle(hLog, &logInfo) ||
+        (logInfo.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        CloseHandle(hLog);
+        return;
     }
+
+    ULONGLONG fileSize = (static_cast<ULONGLONG>(logInfo.nFileSizeHigh) << 32) | logInfo.nFileSizeLow;
+    bool needRotate = false;
+    std::string rotated;
+    if (ShouldTruncateOversizedLog(fileSize)) {
+        needRotate = true;
+    } else if (fileSize > 65536ULL) {
+        std::string existing(static_cast<size_t>(fileSize), '\0');
+        DWORD readBytes = 0;
+        if (ReadFile(hLog, &existing[0], static_cast<DWORD>(existing.size()), &readBytes, nullptr) && readBytes > 0) {
+            existing.resize(readBytes);
+            rotated = RotateLogContent(existing, 65536, 100);
+            needRotate = true;
+        }
+    }
+
+    LARGE_INTEGER zero{};
+    if (needRotate) {
+        if (SetFilePointerEx(hLog, zero, nullptr, FILE_BEGIN) && SetEndOfFile(hLog)) {
+            if (!rotated.empty()) {
+                DWORD written = 0;
+                WriteFile(hLog, rotated.data(), static_cast<DWORD>(rotated.size()), &written, nullptr);
+            }
+        }
+    }
+
+    if (SetFilePointerEx(hLog, zero, nullptr, FILE_END)) {
+        DWORD written = 0;
+        WriteFile(hLog, entry, static_cast<DWORD>(n), &written, nullptr);
+    }
+
+    CloseHandle(hLog);
 }
 
 static void AttachParentConsoleIfInteractive()

@@ -198,11 +198,18 @@ try {
         }
     }
 
-    # Tampered backup with arbitrary registry path must be rejected before any Write/Remove
+    # Tampered backup with valid entry followed by disallowed entry must reject with ZERO writes (two-pass atomic check)
     $tamperedBackup = Join-Path $tmpDir 'vc-tampered.json'
     @{
         SavedAt = (Get-Date).ToString('o')
         Values  = @(
+            @{
+                Path   = 'HKCU:\Control Panel\Desktop'
+                Name   = 'MenuShowDelay'
+                Type   = 'String'
+                Exists = $true
+                Value  = '400'
+            },
             @{
                 Path   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
                 Name   = 'Evil'
@@ -296,7 +303,10 @@ Assert-True ($injText -match 'WAIT_OBJECT_0' -and $injText -match 'GetFinalPathN
 Assert-True ($injText -match 'AttachConsole\(ATTACH_PARENT_PROCESS\)') 'inject-once.cpp must attach parent console in interactive mode'
 Assert-True ($injText -match 'IsWow64Process2' -and $injText -match 'IsCompatibleTargetArchitecture') 'inject-once.cpp must guard target architecture via IsWow64Process2'
 Assert-True ($injText -match 'QueryFullProcessImageNameW' -and $injText -match 'IsTrustedExplorerImagePath') 'inject-once.cpp must verify target process is %SystemRoot%\explorer.exe'
-Assert-True ($injText -match 'FILE_ATTRIBUTE_REPARSE_POINT' -and $injText -match 'ClampRetryAttempts') 'inject-once.cpp must guard log reparse points and clamp CLI retry args'
+Assert-True ($injText -match 'FILE_FLAG_OPEN_REPARSE_POINT' -and $injText -match 'GetFileInformationByHandle' -and $injText -match 'SetEndOfFile') 'inject-once.cpp must open logs with FILE_FLAG_OPEN_REPARSE_POINT, verify handle attributes, and truncate via SetEndOfFile'
+Assert-True ($injText -match 'GetProcessTimes' -and $injText -match 'IsSameProcessCreationTime') 'inject-once.cpp must verify identical process creation time before TriggerRemoteRetry'
+Assert-True ($injText -match 'canonicalImage\.empty\(\)\s*\|\|\s*canonicalWinDir\.empty\(\)') 'inject-once.cpp must fail closed when canonicalization fails'
+Assert-True ($injText -match 'ClampRetryAttempts') 'inject-once.cpp must clamp CLI retry args'
 Assert-True ($cppText -match '!\s*workerWux') 'TaskbarClear.cpp must not spawn IxdeWorkerProc without holding workerWux ref'
 $setupText = Get-Content -LiteralPath (Join-Path $root 'setup.ps1') -Raw
 Assert-True ($setupText -match 'PROCESSOR_ARCHITEW6432' -and $setupText -match 'AMD64') 'setup.ps1 must verify x64 (AMD64) architecture'

@@ -481,6 +481,12 @@ static void TestInjectCoreProperties()
     PROP_ASSERT(!ShouldTruncateOversizedLog(4194303ULL));
     PROP_ASSERT(ShouldTruncateOversizedLog(4194304ULL));
     PROP_ASSERT(ShouldTruncateOversizedLog(10000000ULL));
+
+    // Process creation time identity guard (anti-PID-reuse between inspection and retry)
+    PROP_ASSERT(IsSameProcessCreationTime(123u, 456u, 123u, 456u));
+    PROP_ASSERT(!IsSameProcessCreationTime(123u, 456u, 124u, 456u));
+    PROP_ASSERT(!IsSameProcessCreationTime(123u, 456u, 123u, 457u));
+    PROP_ASSERT(!IsSameProcessCreationTime(0u, 0u, 0u, 0u));
 }
 
 struct MockVisualTreeService3 final : public IVisualTreeService3 {

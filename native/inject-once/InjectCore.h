@@ -155,6 +155,18 @@ inline bool ShouldTruncateOversizedLog(uint64_t fileSize, uint64_t maxRotateRead
     return fileSize >= maxRotateReadBytes;
 }
 
+inline bool IsSameProcessCreationTime(
+    uint32_t lowA,
+    uint32_t highA,
+    uint32_t lowB,
+    uint32_t highB)
+{
+    if ((lowA == 0u && highA == 0u) || (lowB == 0u && highB == 0u)) {
+        return false;
+    }
+    return lowA == lowB && highA == highB;
+}
+
 inline uint32_t ComputeBackoffDelayMs(int attempt)
 {
     if (attempt <= 0) {
