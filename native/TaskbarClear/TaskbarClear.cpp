@@ -30,9 +30,15 @@ static void DebugLog(const char* fmt, ...)
             ReleaseSRWLockExclusive(&g_logLock);
             return;
         }
-        wcscat_s(path, L"\\transparent-taskbar");
+        if (wcscat_s(path, L"\\transparent-taskbar") != 0) {
+            ReleaseSRWLockExclusive(&g_logLock);
+            return;
+        }
         CreateDirectoryW(path, nullptr);
-        wcscat_s(path, L"\\TaskbarClear.log");
+        if (wcscat_s(path, L"\\TaskbarClear.log") != 0) {
+            ReleaseSRWLockExclusive(&g_logLock);
+            return;
+        }
         g_logFile = _wfsopen(path, L"a+", _SH_DENYNO);
         if (!g_logFile) {
             ReleaseSRWLockExclusive(&g_logLock);
@@ -251,7 +257,9 @@ static void EnsureStatusBlock(DWORD pid)
             void* view = MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TaskbarClearStatus));
             if (view) {
                 auto* status = static_cast<TaskbarClearStatus*>(view);
-                status->version = kTaskbarClearStatusVersion;
+                InterlockedExchange(
+                    reinterpret_cast<volatile LONG*>(&status->version),
+                    static_cast<LONG>(kTaskbarClearStatusVersion));
                 g_statusMap = hMap;
                 g_statusView.store(status, std::memory_order_release);
             } else {
@@ -469,7 +477,8 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
     wchar_t dllPath[MAX_PATH];
     DWORD len = GetModuleFileNameW(g_hModule, dllPath, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
-        HRESULT failHr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        DWORD err = (len == 0) ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+        HRESULT failHr = (err != 0) ? HRESULT_FROM_WIN32(err) : E_FAIL;
         StatusSetHr(failHr);
         StatusSetStage(StageFailed);
         return static_cast<DWORD>(failHr);
@@ -523,8 +532,11 @@ static DWORD WINAPI SelfInjectThread(LPVOID)
         if (!GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                 reinterpret_cast<LPCWSTR>(pfnIXDE),
-                &workerWux)) {
-            workerWux = nullptr;
+                &workerWux) || !workerWux) {
+            DWORD err = GetLastError();
+            hr = (err != 0) ? HRESULT_FROM_WIN32(err) : E_HANDLE;
+            StatusSetHr(hr);
+            break;
         }
 
         auto* ctx = new (std::nothrow) IxdeAttemptCtx(pfnIXDE, workerWux, connName, pid, dllPath);

@@ -108,6 +108,9 @@ try {
     @("$h1  inject-once.exe", ("0" * 64 + "  TaskbarClear.dll")) | Set-Content -LiteralPath $manifest -Encoding ASCII
     Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Mismatch hash must fail'
 
+    @("$h1  inject-once.exe", "$h1  inject-once.exe", "$h2  TaskbarClear.dll") | Set-Content -LiteralPath $manifest -Encoding ASCII
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Duplicate entry must fail'
+
     Write-Host '=== Property 6: visual-clean lossless Apply->Apply->Restore (100 cases) ==='
     $specs = Get-VisualCleanRegistrySpec
     for ($trial = 0; $trial -lt 100; $trial++) {
@@ -195,6 +198,36 @@ try {
         }
     }
 
+    # Tampered backup with arbitrary registry path must be rejected before any Write/Remove
+    $tamperedBackup = Join-Path $tmpDir 'vc-tampered.json'
+    @{
+        SavedAt = (Get-Date).ToString('o')
+        Values  = @(
+            @{
+                Path   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+                Name   = 'Evil'
+                Type   = 'String'
+                Exists = $true
+                Value  = 'calc.exe'
+            }
+        )
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tamperedBackup -Encoding UTF8
+    $tamperedRejected = $false
+    $tamperedWrites = 0
+    try {
+        $null = Invoke-VisualCleanRestore -BackupPath $tamperedBackup -RegOps @{
+            Read    = { $null }
+            Write   = { $script:tamperedWrites++ }
+            Remove  = { $script:tamperedWrites++ }
+            Refresh = { }
+        }
+    }
+    catch {
+        $tamperedRejected = $true
+    }
+    Assert-True $tamperedRejected 'Invoke-VisualCleanRestore must reject disallowed registry keys'
+    Assert-True ($tamperedWrites -eq 0) 'Invoke-VisualCleanRestore must not perform writes on disallowed keys'
+
     Write-Host '=== Property 7: Invoke-WithRetry & Rotate-LogFile (100 cases) ==='
     for ($trial = 0; $trial -lt 100; $trial++) {
         $maxAtt = $rng.Next(1, 6)
@@ -262,6 +295,9 @@ Assert-True ($injText -notmatch 'HMODULE modules\[512\]') 'Fixed stack modules[5
 Assert-True ($injText -match 'WAIT_OBJECT_0' -and $injText -match 'GetFinalPathNameByHandleW') 'Missing inject-once safety guards'
 Assert-True ($injText -match 'AttachConsole\(ATTACH_PARENT_PROCESS\)') 'inject-once.cpp must attach parent console in interactive mode'
 Assert-True ($injText -match 'IsWow64Process2' -and $injText -match 'IsCompatibleTargetArchitecture') 'inject-once.cpp must guard target architecture via IsWow64Process2'
+Assert-True ($injText -match 'QueryFullProcessImageNameW' -and $injText -match 'IsTrustedExplorerImagePath') 'inject-once.cpp must verify target process is %SystemRoot%\explorer.exe'
+Assert-True ($injText -match 'FILE_ATTRIBUTE_REPARSE_POINT' -and $injText -match 'ClampRetryAttempts') 'inject-once.cpp must guard log reparse points and clamp CLI retry args'
+Assert-True ($cppText -match '!\s*workerWux') 'TaskbarClear.cpp must not spawn IxdeWorkerProc without holding workerWux ref'
 $setupText = Get-Content -LiteralPath (Join-Path $root 'setup.ps1') -Raw
 Assert-True ($setupText -match 'PROCESSOR_ARCHITEW6432' -and $setupText -match 'AMD64') 'setup.ps1 must verify x64 (AMD64) architecture'
 $binExeBytes = [IO.File]::ReadAllBytes((Join-Path $root 'bin\inject-once.exe'))
@@ -276,12 +312,17 @@ $propCppText = Get-Content -LiteralPath (Join-Path $root 'tests\cpp\property_tes
 Assert-True ($propCppText -notmatch '(?m)\bel\.(Name|Type)\s*=\s*L"') 'Raw wide literal assigned to BSTR field in property_tests.cpp'
 $installTaskText = Get-Content -LiteralPath (Join-Path $root 'install-task.ps1') -Raw
 Assert-True (([regex]::Matches($installTaskText, 'Register-ScheduledTask[\s\S]*?-Force')).Count -ge 2) 'install-task.ps1 must pass -Force to Register-ScheduledTask'
+$visualInstallText = Get-Content -LiteralPath (Join-Path $root 'visual-clean\install-visual-clean-task.ps1') -Raw
+Assert-True ($visualInstallText -match 'Register-ScheduledTask[\s\S]*?-Force') 'visual-clean/install-visual-clean-task.ps1 must pass -Force to Register-ScheduledTask'
 $libText = Get-Content -LiteralPath (Join-Path $root 'scripts\lib.ps1') -Raw
 Assert-True ($libText -match 'Impossible de supprimer la tache existante') 'Remove-ScheduledTaskSafe must report leftover elevated tasks instead of silently failing'
 Assert-True ($libText -notmatch 'cmd\s+/c\s+"schtasks') 'scripts\lib.ps1 must invoke schtasks.exe directly without cmd /c'
 $defExclText = Get-Content -LiteralPath (Join-Path $root 'add-defender-exclusion.ps1') -Raw
 Assert-True ($defExclText -match 'inject-once\.exe' -and $defExclText -match 'TaskbarClear\.dll' -and $defExclText -match '-PassThru') 'add-defender-exclusion.ps1 must target binary files only and use -PassThru'
+Assert-True ($defExclText -match 'quotedSelf') 'add-defender-exclusion.ps1 must quote script path under RunAs elevation'
 Assert-True ($defExclText -notmatch 'Add-MpPreference\s+-ExclusionPath\s+\$binPath') 'add-defender-exclusion.ps1 must not exclude the entire bin directory'
+$releaseYmlText = Get-Content -LiteralPath (Join-Path $root '.github\workflows\release.yml') -Raw
+Assert-True ($releaseYmlText -match 'gh release upload[\s\S]*?--clobber' -and $releaseYmlText -notmatch '\$\{\{\s*env\.ZIP\s*\}\}') 'release.yml must be rerunnable and avoid direct ${{ env.ZIP }} interpolation in pwsh'
 
 Write-Host '=== Property 10: Native MSVC /W4 build + C++ property tests + dumpbin ==='
 $vcvarsCandidates = @(

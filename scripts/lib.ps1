@@ -208,7 +208,10 @@ function Test-ChecksumManifest {
             continue
         }
 
-        $null = $seen.Add($name)
+        if (-not $seen.Add($name)) {
+            $errors.Add("Entree dupliquee dans CHECKSUMS.sha256: $name")
+            continue
+        }
         $checked++
 
         $path = Join-Path $BinDir $name

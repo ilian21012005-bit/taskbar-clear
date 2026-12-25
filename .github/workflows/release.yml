@@ -52,13 +52,28 @@ jobs:
           ) -DestinationPath $zip -Force
           echo "ZIP=$zip" >> $env:GITHUB_ENV
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         shell: pwsh
         run: |
           $tag = $env:RELEASE_TAG
-          gh release create "$tag" "${{ env.ZIP }}" `
-            --title "TaskbarClear $tag" `
-            --generate-notes
+          $zip = $env:ZIP
+          if ([string]::IsNullOrWhiteSpace($zip) -or -not (Test-Path -LiteralPath $zip)) {
+            throw "Release archive missing: $zip"
+          }
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $null = gh release view "$tag" 2>&1
+          $viewExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevPref
+          if ($viewExit -eq 0) {
+            gh release upload "$tag" "$zip" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release asset for $tag" }
+          } else {
+            gh release create "$tag" "$zip" `
+              --title "TaskbarClear $tag" `
+              --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag" }
+          }

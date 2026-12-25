@@ -110,6 +110,36 @@ static DWORD FindExplorerPid()
     return pid;
 }
 
+static bool VerifyTargetIsSystemExplorer(HANDLE hProcess, std::string& summary)
+{
+    wchar_t imageBuf[1024];
+    DWORD imageLen = static_cast<DWORD>(sizeof(imageBuf) / sizeof(imageBuf[0]));
+    if (!QueryFullProcessImageNameW(hProcess, 0, imageBuf, &imageLen) || imageLen == 0) {
+        summary = FormatWin32Error("QueryFullProcessImageNameW(explorer)", GetLastError());
+        return false;
+    }
+
+    wchar_t winDirBuf[MAX_PATH];
+    UINT winDirLen = GetWindowsDirectoryW(winDirBuf, MAX_PATH);
+    if (winDirLen == 0 || winDirLen >= MAX_PATH) {
+        summary = FormatWin32Error("GetWindowsDirectoryW", GetLastError());
+        return false;
+    }
+
+    std::wstring imagePath(imageBuf, imageLen);
+    std::wstring winDir(winDirBuf, winDirLen);
+    std::wstring canonicalImage = GetCanonicalPath(imagePath, false);
+    std::wstring canonicalWinDir = GetCanonicalPath(winDir, true);
+    const std::wstring& effectiveImage = canonicalImage.empty() ? imagePath : canonicalImage;
+    const std::wstring& effectiveWinDir = canonicalWinDir.empty() ? winDir : canonicalWinDir;
+
+    if (!IsTrustedExplorerImagePath(effectiveImage, effectiveWinDir)) {
+        summary = "ERREUR: processus cible non autorise (attendu: %SystemRoot%\\explorer.exe)";
+        return false;
+    }
+    return true;
+}
+
 static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std::wstring& outRemotePath)
 {
     outRemoteBase = nullptr;
@@ -117,6 +147,12 @@ static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std:
 
     HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hProcess) {
+        return false;
+    }
+
+    std::string ignoredSummary;
+    if (!VerifyTargetIsSystemExplorer(hProcess, ignoredSummary)) {
+        CloseHandle(hProcess);
         return false;
     }
 
@@ -137,9 +173,9 @@ static bool FindLoadedTaskbarClearModule(DWORD pid, HMODULE& outRemoteBase, std:
 
     DWORD capBytes = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
     DWORD count = (std::min)(needed, capBytes) / static_cast<DWORD>(sizeof(HMODULE));
-    wchar_t modulePath[MAX_PATH];
+    wchar_t modulePath[1024];
     for (DWORD i = 0; i < count; ++i) {
-        if (GetModuleFileNameExW(hProcess, modules[i], modulePath, MAX_PATH) &&
+        if (GetModuleFileNameExW(hProcess, modules[i], modulePath, 1024) &&
             IsTaskbarClearModulePath(modulePath)) {
             outRemoteBase = modules[i];
             outRemotePath = modulePath;
@@ -308,6 +344,11 @@ static bool Inject(DWORD pid, const std::wstring& dllPath, DWORD& outModuleLow, 
         return false;
     }
 
+    if (!VerifyTargetIsSystemExplorer(hProcess, summary)) {
+        CloseHandle(hProcess);
+        return false;
+    }
+
     if (!CheckExplorerArchitecture(hProcess, summary)) {
         CloseHandle(hProcess);
         return false;
@@ -420,6 +461,11 @@ static bool TriggerRemoteRetry(
         pid);
     if (!hProcess) {
         summary = FormatWin32Error("OpenProcess(explorer)", GetLastError());
+        return false;
+    }
+
+    if (!VerifyTargetIsSystemExplorer(hProcess, summary)) {
+        CloseHandle(hProcess);
         return false;
     }
 
@@ -581,7 +627,15 @@ static void AppendLogonLine(const std::string& line)
 
     std::wstring dir = std::wstring(localAppData) + L"\\transparent-taskbar";
     CreateDirectoryW(dir.c_str(), nullptr);
+    DWORD dirAttrs = GetFileAttributesW(dir.c_str());
+    if (dirAttrs == INVALID_FILE_ATTRIBUTES || (dirAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return;
+    }
     std::wstring logPath = dir + L"\\inject-at-logon.log";
+    DWORD logAttrs = GetFileAttributesW(logPath.c_str());
+    if (logAttrs != INVALID_FILE_ATTRIBUTES && (logAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return;
+    }
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -601,13 +655,20 @@ static void AppendLogonLine(const std::string& line)
     if (hMutex) {
         DWORD w = WaitForSingleObject(hMutex, 1000);
         locked = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        if (!locked) {
+            CloseHandle(hMutex);
+            return;
+        }
     }
 
     std::string existing;
+    bool truncateOversized = false;
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &fad)) {
         ULONGLONG fileSize = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-        if (fileSize > 65536ULL && fileSize < 4194304ULL) {
+        if (ShouldTruncateOversizedLog(fileSize)) {
+            truncateOversized = true;
+        } else if (fileSize > 65536ULL) {
             HANDLE hRead = CreateFileW(
                 logPath.c_str(),
                 GENERIC_READ,
@@ -629,8 +690,8 @@ static void AppendLogonLine(const std::string& line)
         }
     }
 
-    if (!existing.empty()) {
-        std::string rotated = RotateLogContent(existing, 65536, 100);
+    if (truncateOversized || !existing.empty()) {
+        std::string rotated = truncateOversized ? std::string() : RotateLogContent(existing, 65536, 100);
         HANDLE hTrunc = CreateFileW(
             logPath.c_str(),
             GENERIC_WRITE,
@@ -701,9 +762,9 @@ int wmain(int argc, wchar_t** argv)
         if (wcscmp(argv[i], L"--logon") == 0) {
             logonMode = true;
         } else if (wcscmp(argv[i], L"--attempts") == 0 && i + 1 < argc) {
-            maxAttempts = _wtoi(argv[++i]);
+            maxAttempts = ClampRetryAttempts(_wtoi(argv[++i]));
         } else if (wcscmp(argv[i], L"--delay-sec") == 0 && i + 1 < argc) {
-            delaySec = _wtoi(argv[++i]);
+            delaySec = ClampRetryDelaySec(_wtoi(argv[++i]));
         }
     }
 

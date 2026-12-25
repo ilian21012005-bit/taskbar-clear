@@ -232,20 +232,36 @@ function Invoke-VisualCleanRestore {
     if (-not $RegOps) { $RegOps = New-DefaultVisualRegOps }
 
     $backup = Get-Content -LiteralPath $BackupPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $allowedSpecs = @{}
+    foreach ($spec in (Get-VisualCleanRegistrySpec)) {
+        $allowedSpecs["$($spec.Path)|$($spec.Name)"] = $spec.Type
+    }
+
     $restored = 0
     $removed = 0
 
     foreach ($entry in @($backup.Values)) {
+        $entryPath = [string]$entry.Path
+        $entryName = [string]$entry.Name
+        $entryKey = "$entryPath|$entryName"
+        if (-not $allowedSpecs.ContainsKey($entryKey)) {
+            throw "Entree registre non autorisee dans la sauvegarde : $entryPath ($entryName)"
+        }
+        $expectedType = $allowedSpecs[$entryKey]
+        if ([string]$entry.Type -ne $expectedType) {
+            throw "Type registre inattendu dans la sauvegarde pour $entryPath ($entryName) : $($entry.Type)"
+        }
+
         $hasExists = ($null -ne $entry.PSObject.Properties['Exists'])
         $exists = if ($hasExists) { [bool]$entry.Exists } else { ($null -ne $entry.Value) }
 
         if (-not $exists -or $null -eq $entry.Value) {
-            & $RegOps.Remove $entry.Path $entry.Name
+            & $RegOps.Remove $entryPath $entryName
             $removed++
         }
         else {
-            $val = ConvertFrom-VisualBackupValue -Value $entry.Value -Type $entry.Type
-            & $RegOps.Write $entry.Path $entry.Name $val $entry.Type
+            $val = ConvertFrom-VisualBackupValue -Value $entry.Value -Type $expectedType
+            & $RegOps.Write $entryPath $entryName $val $expectedType
             $restored++
         }
     }

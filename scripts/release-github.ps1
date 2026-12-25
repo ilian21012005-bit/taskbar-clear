@@ -47,9 +47,24 @@ else {
     $notesArg = @('--generate-notes')
 }
 
-gh release create $Tag $zip `
-    --repo 'ilian21012005-bit/taskbar-clear' `
-    --title $releaseTitle `
-    @notesArg
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$null = gh release view $Tag --repo 'ilian21012005-bit/taskbar-clear' 2>&1
+$viewExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPref
 
-Write-Host "Release publiee : $Tag"
+if ($viewExit -eq 0) {
+    gh release upload $Tag $zip `
+        --repo 'ilian21012005-bit/taskbar-clear' `
+        --clobber
+    if ($LASTEXITCODE -ne 0) { throw "Echec upload asset release : $Tag" }
+    Write-Host "Asset release mis a jour : $Tag"
+}
+else {
+    gh release create $Tag $zip `
+        --repo 'ilian21012005-bit/taskbar-clear' `
+        --title $releaseTitle `
+        @notesArg
+    if ($LASTEXITCODE -ne 0) { throw "Echec creation release : $Tag" }
+    Write-Host "Release publiee : $Tag"
+}
