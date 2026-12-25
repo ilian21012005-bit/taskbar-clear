@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 [CmdletBinding()]
 param(
     [switch]$RequireNativeBuild
@@ -45,6 +45,10 @@ for ($i = 0; $i -lt 200; $i++) {
     Assert-True (-not (Test-SubPath -ChildPath "$parent\..\bin-evil\inject-once.exe" -ParentDir $parent)) 'Traversal bypass!'
     Assert-True (-not (Test-SubPath -ChildPath "D:\base\$seg\bin\inject-once.exe" -ParentDir $parent)) 'Cross-drive bypass!'
 }
+Assert-True (Test-SubPath -ChildPath 'C:\base\bin' -ParentDir 'C:\base\bin\') 'Exact directory match with trailing slash must pass'
+Assert-True (Test-SubPath -ChildPath 'c:\BASE\BIN\inject-once.exe' -ParentDir 'C:\base\bin') 'Case-insensitive child match must pass'
+Assert-True (-not (Test-SubPath -ChildPath '' -ParentDir 'C:\base\bin')) 'Empty child path must fail'
+Assert-True (-not (Test-SubPath -ChildPath 'C:\base\bin\a.exe' -ParentDir '   ')) 'Whitespace parent path must fail'
 
 Write-Host '=== Property 3: Format-UnlockTaskXml escaping & round-trip (200 cases) ==='
 $specials = @('a', 'b', ' ', '&', '<', '>', '"', "'", 'é', '\', '_', '-')
@@ -59,6 +63,7 @@ for ($i = 0; $i -lt 200; $i++) {
     $doc = [xml]$xmlText
     Assert-True ($doc.Task.RegistrationInfo.Description -eq $desc) 'Description mismatch'
     Assert-True ($doc.Task.Triggers.SessionStateChangeTrigger.StateChange -eq 'SessionUnlock') 'StateChange mismatch'
+    Assert-True ($doc.Task.Triggers.SessionStateChangeTrigger.Delay -eq 'PT5S') 'Delay mismatch'
     Assert-True ($doc.Task.Principals.Principal.RunLevel -eq 'LeastPrivilege') 'RunLevel must be LeastPrivilege'
     Assert-True ($doc.Task.Principals.Principal.LogonType -eq 'InteractiveToken') 'LogonType mismatch'
     Assert-True ($doc.Task.Principals.Principal.UserId -eq $user) 'UserId mismatch'
@@ -68,10 +73,16 @@ for ($i = 0; $i -lt 200; $i++) {
     Assert-True ($doc.Task.Settings.DisallowStartIfOnBatteries -eq 'false') 'DisallowStartIfOnBatteries must be false'
     Assert-True ($doc.Task.Settings.StopIfGoingOnBatteries -eq 'false') 'StopIfGoingOnBatteries must be false'
 }
+$xmlInjPayload = '</Arguments><Exec><Command>evil.exe</Command></Exec><Arguments>'
+$xmlInjDoc = [xml](Format-UnlockTaskXml -Description 'd' -UserId 'u' -Command 'C:\bin\inject-once.exe' -Arguments $xmlInjPayload -WorkingDirectory 'C:\bin' -Delay 'PT5S')
+Assert-True (@($xmlInjDoc.Task.Actions.Exec).Count -eq 1) 'XML injection created extra Exec element'
+Assert-True ($xmlInjDoc.Task.Actions.Exec.Arguments -eq $xmlInjPayload) 'XML injection payload was not preserved verbatim'
 
 Write-Host '=== Property 4: Test-ScheduledTaskResultOk (200 cases) ==='
 Assert-True (Test-ScheduledTaskResultOk -LastTaskResult 0) '0 must be OK'
 Assert-True (Test-ScheduledTaskResultOk -LastTaskResult 267011) '267011 must be OK'
+Assert-True (-not (Test-ScheduledTaskResultOk -LastTaskResult -1)) '-1 must fail'
+Assert-True (-not (Test-ScheduledTaskResultOk -LastTaskResult -2147024894)) 'negative HRESULT must fail'
 for ($i = 0; $i -lt 200; $i++) {
     $code = $rng.Next(1, 1000000)
     if ($code -eq 267011) { $code = 267012 }
@@ -110,6 +121,63 @@ try {
 
     @("$h1  inject-once.exe", "$h1  inject-once.exe", "$h2  TaskbarClear.dll") | Set-Content -LiteralPath $manifest -Encoding ASCII
     Assert-True (-not (Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir).Ok) 'Duplicate entry must fail'
+
+    Assert-True (-not (Test-ChecksumManifest -ManifestPath (Join-Path $tmpDir 'does-not-exist.sha256') -BinDir $tmpDir).Ok) 'Missing manifest file must fail'
+
+    foreach ($badEntry in @('..\inject-once.exe', 'sub\inject-once.exe', 'sub/TaskbarClear.dll')) {
+        @("$h1  $badEntry", "$h2  TaskbarClear.dll") | Set-Content -LiteralPath $manifest -Encoding ASCII
+        $badRes = Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir
+        Assert-True (-not $badRes.Ok) "Traversal/path entry must fail: $badEntry"
+    }
+
+    foreach ($badHashLine in @(
+        (('a' * 63) + '  inject-once.exe'),
+        (('a' * 65) + '  inject-once.exe'),
+        (('g' * 64) + '  inject-once.exe'),
+        ("${h1}inject-once.exe")
+    )) {
+        @($badHashLine, "$h2  TaskbarClear.dll") | Set-Content -LiteralPath $manifest -Encoding ASCII
+        $badHashRes = Test-ChecksumManifest -ManifestPath $manifest -BinDir $tmpDir
+        Assert-True (-not $badHashRes.Ok) "Malformed hash line must fail: $badHashLine"
+    }
+
+    # End-to-end negative tests on an isolated copy of scripts\verify-checksums.ps1
+    $vcRoot = Join-Path $tmpDir 'vc-e2e'
+    $vcScripts = Join-Path $vcRoot 'scripts'
+    $vcBin = Join-Path $vcRoot 'bin'
+    New-Item -ItemType Directory -Path $vcScripts, $vcBin -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'scripts\lib.ps1') -Destination (Join-Path $vcScripts 'lib.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $root 'scripts\verify-checksums.ps1') -Destination (Join-Path $vcScripts 'verify-checksums.ps1') -Force
+    $vcExe = Join-Path $vcBin 'inject-once.exe'
+    $vcDll = Join-Path $vcBin 'TaskbarClear.dll'
+    $vcManifest = Join-Path $vcBin 'CHECKSUMS.sha256'
+    $vcScript = Join-Path $vcScripts 'verify-checksums.ps1'
+    $psHost = (Get-Process -Id $PID).Path
+
+    [IO.File]::WriteAllBytes($vcExe, [byte[]](10, 20, 30, 40))
+    [IO.File]::WriteAllBytes($vcDll, [byte[]](50, 60, 70, 80))
+    $vcH1 = (Get-FileHash -LiteralPath $vcExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $vcH2 = (Get-FileHash -LiteralPath $vcDll -Algorithm SHA256).Hash.ToLowerInvariant()
+    @("$vcH1  inject-once.exe", "$vcH2  TaskbarClear.dll") | Set-Content -LiteralPath $vcManifest -Encoding ASCII
+    & $psHost -NoProfile -File $vcScript | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "verify-checksums.ps1 must return 0 for valid binaries (got $LASTEXITCODE)"
+
+    # Altered file on disk -> exit 1
+    [IO.File]::WriteAllBytes($vcExe, [byte[]](10, 20, 30, 41))
+    & $psHost -NoProfile -File $vcScript | Out-Null
+    Assert-True ($LASTEXITCODE -ne 0) 'verify-checksums.ps1 must fail on altered file'
+
+    # Missing file on disk -> exit 1
+    [IO.File]::WriteAllBytes($vcExe, [byte[]](10, 20, 30, 40))
+    Remove-Item -LiteralPath $vcDll -Force
+    & $psHost -NoProfile -File $vcScript | Out-Null
+    Assert-True ($LASTEXITCODE -ne 0) 'verify-checksums.ps1 must fail on missing file'
+
+    # Malformed hash -> exit 1
+    [IO.File]::WriteAllBytes($vcDll, [byte[]](50, 60, 70, 80))
+    @('not-a-sha256  inject-once.exe', "$vcH2  TaskbarClear.dll") | Set-Content -LiteralPath $vcManifest -Encoding ASCII
+    & $psHost -NoProfile -File $vcScript | Out-Null
+    Assert-True ($LASTEXITCODE -ne 0) 'verify-checksums.ps1 must fail on malformed hash'
 
     Write-Host '=== Property 6: visual-clean lossless Apply->Apply->Restore (100 cases) ==='
     $specs = Get-VisualCleanRegistrySpec
@@ -235,6 +303,75 @@ try {
     Assert-True $tamperedRejected 'Invoke-VisualCleanRestore must reject disallowed registry keys'
     Assert-True ($tamperedWrites -eq 0) 'Invoke-VisualCleanRestore must not perform writes on disallowed keys'
 
+    # Registry allowlist spec invariants (HKCU only, valid types, unique Path|Name)
+    $seenSpecs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($spec in $specs) {
+        Assert-True ($spec.Path.StartsWith('HKCU:\', [StringComparison]::OrdinalIgnoreCase)) "Spec must target HKCU only: $($spec.Path)"
+        Assert-True (-not [string]::IsNullOrWhiteSpace($spec.Name)) "Spec name must be non-empty: $($spec.Path)"
+        Assert-True ($spec.Type -in @('String', 'DWord', 'Binary')) "Unsupported spec type: $($spec.Type)"
+        Assert-True ($seenSpecs.Add("$($spec.Path)|$($spec.Name)")) "Duplicate registry spec: $($spec.Path)|$($spec.Name)"
+    }
+
+    function Assert-RestoreRejected {
+        param([string]$Label, [object[]]$Values)
+        $badPath = Join-Path $tmpDir ('vc-bad-' + [guid]::NewGuid().ToString('N') + '.json')
+        @{ SavedAt = (Get-Date).ToString('o'); Values = $Values } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $badPath -Encoding UTF8
+        $rejected = $false
+        $script:rejectWrites = 0
+        try {
+            $null = Invoke-VisualCleanRestore -BackupPath $badPath -RegOps @{
+                Read    = { $null }
+                Write   = { $script:rejectWrites++ }
+                Remove  = { $script:rejectWrites++ }
+                Refresh = { }
+            }
+        }
+        catch {
+            $rejected = $true
+        }
+        Assert-True $rejected "Invoke-VisualCleanRestore must reject: $Label"
+        Assert-True ($script:rejectWrites -eq 0) "Invoke-VisualCleanRestore must perform 0 writes on: $Label"
+    }
+
+    $validFirst = @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'MenuShowDelay'; Type = 'String'; Exists = $true; Value = '400' }
+    Assert-RestoreRejected -Label 'disallowed name under allowed path' -Values @($validFirst, @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'Wallpaper'; Type = 'String'; Exists = $true; Value = 'x' })
+    Assert-RestoreRejected -Label 'type mismatch on allowed key' -Values @($validFirst, @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'DragFullWindows'; Type = 'DWord'; Exists = $true; Value = 0 })
+    Assert-RestoreRejected -Label 'invalid Base64 Binary value' -Values @($validFirst, @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'UserPreferencesMask'; Type = 'Binary'; Exists = $true; Value = '!!!not-base64!!!' })
+    Assert-RestoreRejected -Label 'invalid DWord value' -Values @($validFirst, @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'; Name = 'TaskbarAnimations'; Type = 'DWord'; Exists = $true; Value = 'not-an-int' })
+    Assert-RestoreRejected -Label 'quoting/injection in path' -Values @($validFirst, @{ Path = "HKCU:\Control Panel\Desktop'; calc.exe"; Name = 'MenuShowDelay'; Type = 'String'; Exists = $true; Value = '0' })
+    Assert-RestoreRejected -Label 'quoting/injection in name' -Values @($validFirst, @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'MenuShowDelay";evil'; Type = 'String'; Exists = $true; Value = '0' })
+
+    $missingBackupRejected = $false
+    try {
+        $null = Invoke-VisualCleanRestore -BackupPath (Join-Path $tmpDir 'vc-missing.json') -RegOps @{
+            Read = { $null }; Write = { }; Remove = { }; Refresh = { }
+        }
+    }
+    catch {
+        $missingBackupRejected = $true
+    }
+    Assert-True $missingBackupRejected 'Invoke-VisualCleanRestore must fail when backup file is missing'
+
+    # Legacy backup without Exists property (non-null -> Write, null -> Remove)
+    $legacyBackup = Join-Path $tmpDir 'vc-legacy.json'
+    @{
+        SavedAt = (Get-Date).ToString('o')
+        Values  = @(
+            @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'MenuShowDelay'; Type = 'String'; Value = '250' },
+            @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'DragFullWindows'; Type = 'String'; Value = $null }
+        )
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $legacyBackup -Encoding UTF8
+    $legacyStore = @{ 'HKCU:\Control Panel\Desktop|DragFullWindows' = '0' }
+    $legacyRes = Invoke-VisualCleanRestore -BackupPath $legacyBackup -RegOps @{
+        Read    = { param([string]$p, [string]$n) $legacyStore["$p|$n"] }
+        Write   = { param([string]$p, [string]$n, $v, [string]$t) $legacyStore["$p|$n"] = $v }
+        Remove  = { param([string]$p, [string]$n) $null = $legacyStore.Remove("$p|$n") }
+        Refresh = { }
+    }
+    Assert-True ($legacyRes.Restored -eq 1 -and $legacyRes.Removed -eq 1) 'Legacy backup Exists fallback mismatch'
+    Assert-True ($legacyStore['HKCU:\Control Panel\Desktop|MenuShowDelay'] -eq '250') 'Legacy restore failed to write value'
+    Assert-True (-not $legacyStore.ContainsKey('HKCU:\Control Panel\Desktop|DragFullWindows')) 'Legacy restore failed to remove null entry'
+
     Write-Host '=== Property 7: Invoke-WithRetry & Rotate-LogFile (100 cases) ==='
     for ($trial = 0; $trial -lt 100; $trial++) {
         $maxAtt = $rng.Next(1, 6)
@@ -259,12 +396,42 @@ try {
         Assert-True ($rc -eq $expRc) "Retry return code mismatch"
     }
 
+    $script:clampCalls = 0
+    $script:clampDelay = -1
+    $clampRc = Invoke-WithRetry -MaxAttempts 0 -RetryDelaySeconds -5 -Action {
+        $script:clampCalls++
+        return 4
+    } -SleepFn {
+        param([int]$s)
+        $script:clampDelay = $s
+    }
+    Assert-True ($script:clampCalls -eq 1 -and $clampRc -eq 4 -and $script:clampDelay -eq -1) 'MaxAttempts=0 must clamp to 1'
+
+    $script:negSleep = -1
+    $null = Invoke-WithRetry -MaxAttempts 2 -RetryDelaySeconds -5 -Action {
+        param([int]$a)
+        if ($a -eq 1) { return 2 }
+        return 0
+    } -SleepFn {
+        param([int]$s)
+        $script:negSleep = $s
+    }
+    Assert-True ($script:negSleep -eq 0) 'Negative RetryDelaySeconds must clamp to 0'
+
     $rotLog = Join-Path $tmpDir 'rot.log'
+    Rotate-LogFile -Path (Join-Path $tmpDir 'missing.log') -MaxBytes 128 -KeepLines 5
+    'short' | Set-Content -LiteralPath $rotLog -Encoding UTF8
+    Rotate-LogFile -Path $rotLog -MaxBytes 4096 -KeepLines 10
+    Assert-True ((@(Get-Content -LiteralPath $rotLog)).Count -eq 1) 'Small log file must not be truncated'
+
     1..300 | ForEach-Object { "line-$($_)-" + ('x' * 300) } | Set-Content -LiteralPath $rotLog -Encoding UTF8
     Rotate-LogFile -Path $rotLog -MaxBytes 4096 -KeepLines 10
     $kept = @(Get-Content -LiteralPath $rotLog)
     Assert-True ($kept.Count -eq 10) "Expected 10 rotated lines, got $($kept.Count)"
     Assert-True ($kept[9] -like 'line-300-*') 'Newest line lost in log rotation'
+
+    Rotate-LogFile -Path $rotLog -MaxBytes 16 -KeepLines 0
+    Assert-True ((@(Get-Content -LiteralPath $rotLog)).Count -eq 0) 'KeepLines=0 must empty oversized log'
 }
 finally {
     if (Test-Path -LiteralPath $tmpDir) {
@@ -333,6 +500,9 @@ Assert-True ($defExclText -match 'quotedSelf') 'add-defender-exclusion.ps1 must 
 Assert-True ($defExclText -notmatch 'Add-MpPreference\s+-ExclusionPath\s+\$binPath') 'add-defender-exclusion.ps1 must not exclude the entire bin directory'
 $releaseYmlText = Get-Content -LiteralPath (Join-Path $root '.github\workflows\release.yml') -Raw
 Assert-True ($releaseYmlText -match 'gh release upload[\s\S]*?--clobber' -and $releaseYmlText -notmatch '\$\{\{\s*env\.ZIP\s*\}\}') 'release.yml must be rerunnable and avoid direct ${{ env.ZIP }} interpolation in pwsh'
+Assert-True ($releaseYmlText -match '(?m)^permissions:\r?\n  contents: read\r?\n\r?\njobs:') 'release.yml must keep global permissions scoped to contents: read'
+Assert-True ($releaseYmlText -match '(?m)^      id-token: write\r?$' -and $releaseYmlText -match '(?m)^      attestations: write\r?$') 'release.yml must grant id-token: write and attestations: write on the release job'
+Assert-True ($releaseYmlText -match 'uses:\s*actions/attest-build-provenance@[0-9a-f]{40}\b') 'release.yml must pin actions/attest-build-provenance to a 40-hex commit SHA'
 
 Write-Host '=== Property 10: Native MSVC /W4 build + C++ property tests + dumpbin ==='
 $vcvarsCandidates = @(

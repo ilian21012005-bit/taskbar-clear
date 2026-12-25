@@ -88,12 +88,14 @@ Logon log: `%LOCALAPPDATA%\transparent-taskbar\inject-at-logon.log`
 
 ## How it works
 
+![TaskbarClear architecture — Logon/Unlock, inject-once.exe, InitializeXamlDiagnosticsEx, TaskbarClear.dll XAML TAP, exit](docs/assets/architecture.svg)
+
 ```text
-Logon (+5 s) → inject-once.exe --logon → LoadLibrary(TaskbarClear.dll) → exit
-                                                      ↓
-                                            explorer.exe (TAP XAML)
-                                                      ↓
-                              BackgroundFill / BackgroundStroke → Transparent
+Logon/Unlock (+5 s) → inject-once.exe --logon → LoadLibraryW(TaskbarClear.dll) → exit
+                                                          ↓
+                                     explorer.exe (InitializeXamlDiagnosticsEx / TAP)
+                                                          ↓
+                            BackgroundFill / BackgroundStroke → Opacity 0 / Transparent
 ```
 
 On Win11 25H2, `SetWindowCompositionAttribute` alone is no longer enough (opaque XAML taskbar).

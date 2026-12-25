@@ -13,6 +13,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -36,6 +38,7 @@ jobs:
         run: powershell -NoProfile -File .\tests\ps\PropertyTests.ps1 -RequireNativeBuild
 
       - name: Pack zip
+        id: pack
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         shell: pwsh
@@ -51,6 +54,12 @@ jobs:
             'bin\CHECKSUMS.sha256'
           ) -DestinationPath $zip -Force
           echo "ZIP=$zip" >> $env:GITHUB_ENV
+          echo "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.pack.outputs.zip }}
 
       - name: Create or update GitHub Release
         env:
